@@ -1,8 +1,8 @@
-use std::{io, marker::PhantomData, num::NonZeroUsize};
+use std::{io, marker::PhantomData, num::NonZeroUsize, ops::Deref};
 
 use halo2_proofs::{dev::MockProver, halo2curves::ff::WithSmallOrderMulGroup};
 use nifs::sangria::CONSISTENCY_MARKERS_COUNT;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tracing::*;
 
 pub use super::super::step_circuit::{self, StepCircuit, SynthesisError};
@@ -21,12 +21,12 @@ use crate::{
     nifs::{
         self,
         sangria::{
-            accumulator::{FoldablePlonkTrace, RelaxedPlonkTrace},
-            FoldablePlonkInstance, GateDeciderProof, GateDeciderProverParam,
-            GateDeciderVerifierParam, GetConsistencyMarkers, QueryLayout, VanillaFS, VerifyError,
+            FoldablePlonkInstance, GateDeciderProof, GateDeciderProverParam, GateDeciderVerifierParam, GetConsistencyMarkers, QueryLayout, VanillaFS, VerifyError, accumulator::{FoldablePlonkTrace, RelaxedPlonkTrace}, ipa::IpaParams, secondary_decider::{
+                SecondaryGateProof, SecondaryPermutationProof, build_gate_identity_params, gate::build_secondary_perm_params, prove_secondary_gate_identity, prove_secondary_permutation, verify_secondary_gate_identity, verify_secondary_permutation
+            }
         },
     },
-    poseidon::{random_oracle::ROTrait, ROPair},
+    poseidon::{ROPair, random_oracle::ROTrait},
     sps,
     table::CircuitRunner,
     util::ScalarToBase,
@@ -144,11 +144,13 @@ pub enum VerificationError {
 pub trait IvcCurveCycle {
     // C1 is a curve whose Base field matches C2's Scalar field
     type C1: CurveAffine<Base = <Self::C2 as PrimeCurveAffine>::Scalar, ScalarExt = Self::C1Scalar>
-        + Serialize + DeserializeOwned;
+        + Serialize
+        + DeserializeOwned;
 
     // C2 is a curve whose Base field matches C1's Scalar field
     type C2: CurveAffine<Base = <Self::C1 as PrimeCurveAffine>::Scalar, ScalarExt = Self::C2Scalar>
-        + Serialize + DeserializeOwned;
+        + Serialize
+        + DeserializeOwned;
 
     // Associated types to bubble up the scalar and constraint requirements cleanly
     type C1Scalar: Serialize
@@ -174,7 +176,6 @@ where
     SC1: StepCircuit<A1, Cycle::C1Scalar>,
     SC2: StepCircuit<A2, Cycle::C2Scalar>,
 {
-    // existing fields ...
     primary: StepCircuitContext<A1, Cycle::C1, SC1>,
     secondary: StepCircuitContext<A2, Cycle::C2, SC2>,
     step: usize,
@@ -1024,37 +1025,21 @@ where
 
 /// The complete set of artifacts an external verifier needs to validate
 /// the IVC run.
-///
-/// "External" here means: a party that did not run the IVC themselves
-/// and does not have access to the original witness data.
-///
-/// Contents:
-/// - Primary side: the relaxed accumulator instance + decider proof.
-///   No witness data; the decider proof is succinct.
-/// - Secondary side: the full relaxed trace (instance + witness).
-///   The secondary is verified via native `is_sat`, which needs the
-///   witness.  This is the pragmatic choice for now — the secondary
-///   doesn't have FFT-friendly arithmetic, so a succinct decider for
-///   it would require a different SNARK construction.
-/// - Dangling secondary trace from the final fold step: instance + witness.
-///   This is the last step's secondary trace that hasn't been folded
-///   yet.  Verified via native SPS satisfaction check.
-/// - Public instances on the primary side, for the hash-accumulator check.
-/// - The final primary z_i (output of the IVC), so the external verifier
-///   knows what was claimed to be computed.
-/// - The number of steps and the initial z_0, for marker reconstruction.
 #[derive(Serialize, Deserialize)]
-#[serde(bound(serialize = "
+#[serde(
+    bound(serialize = "
     C1: Serialize,
     C2: Serialize,
     C1::ScalarExt: Serialize,
     C2::ScalarExt: Serialize,
-"), bound(deserialize = "
+"),
+    bound(deserialize = "
     C1: Deserialize<'de>,
     C2: Deserialize<'de>,
     C1::ScalarExt: Deserialize<'de>,
     C2::ScalarExt: Deserialize<'de>,
-"))]
+")
+)]
 pub struct IvcProofArtifact<const A1: usize, const A2: usize, C1, C2>
 where
     C1: CurveAffine + Serialize,
@@ -1070,19 +1055,25 @@ where
     #[serde(with = "serde_arrays")]
     pub primary_z_i: [C1::Scalar; A1],
 
-    // Secondary side.
-    pub secondary_relaxed_trace: RelaxedPlonkTrace<C2, { CONSISTENCY_MARKERS_COUNT }>,
+    // Secondary side: relaxed accumulator (instance only, no witness).
+    pub secondary_relaxed_instance:
+        nifs::sangria::accumulator::RelaxedPlonkInstance<C2, { CONSISTENCY_MARKERS_COUNT }>,
     pub secondary_pub_instances: Vec<Instances<C2::Scalar>>,
     #[serde(with = "serde_arrays")]
     pub secondary_z_0: [C2::Scalar; A2],
     #[serde(with = "serde_arrays")]
     pub secondary_z_i: [C2::Scalar; A2],
 
-    // Dangling secondary trace from the final step.
-    pub dangling_secondary_trace: FoldablePlonkTrace<C2, { CONSISTENCY_MARKERS_COUNT }>,
+    // Dangling secondary instance from the final step (NO witness).
+    pub dangling_secondary_instance: FoldablePlonkInstance<C2, { CONSISTENCY_MARKERS_COUNT }>,
 
-    // Number of steps performed (so the verifier knows what to reconstruct).
     pub num_steps: usize,
+
+    // Succinct proofs replacing native is_sat for the secondary.
+    pub secondary_accumulator_gate_proof: SecondaryGateProof<C2>,
+    pub secondary_accumulator_perm_proof: SecondaryPermutationProof<C2>,
+    pub secondary_dangling_gate_proof: SecondaryGateProof<C2>,
+    pub secondary_dangling_perm_proof: SecondaryPermutationProof<C2>,
 }
 
 impl<const A1: usize, const A2: usize, C1, C2> IvcProofArtifact<A1, A2, C1, C2>
@@ -1105,7 +1096,7 @@ where
             + bincode::serialized_size(&self.primary_z_0).unwrap()
             + bincode::serialized_size(&self.primary_z_i).unwrap();
 
-        let secondary_size = bincode::serialized_size(&self.secondary_relaxed_trace).unwrap()
+        let secondary_size = bincode::serialized_size(&self.secondary_relaxed_instance).unwrap()
             + self
                 .secondary_pub_instances
                 .iter()
@@ -1113,7 +1104,11 @@ where
                 .sum::<u64>()
             + bincode::serialized_size(&self.secondary_z_0).unwrap()
             + bincode::serialized_size(&self.secondary_z_i).unwrap()
-            + bincode::serialized_size(&self.dangling_secondary_trace).unwrap();
+            + bincode::serialized_size(&self.dangling_secondary_instance).unwrap()
+            + bincode::serialized_size(&self.secondary_accumulator_gate_proof).unwrap()
+            + bincode::serialized_size(&self.secondary_accumulator_perm_proof).unwrap()
+            + bincode::serialized_size(&self.secondary_dangling_gate_proof).unwrap()
+            + bincode::serialized_size(&self.secondary_dangling_perm_proof).unwrap();
 
         (primary_size as usize, secondary_size as usize)
     }
@@ -1129,12 +1124,6 @@ where
     SC1: StepCircuit<A1, <Cycle::C1 as PrimeCurveAffine>::Scalar>,
     SC2: StepCircuit<A2, <Cycle::C2 as PrimeCurveAffine>::Scalar>,
 {
-    /// Produce a self-contained proof artifact that can be verified
-    /// externally without access to the original witness or to the
-    /// IVC's internal state.
-    ///
-    /// Internally: produces the primary decider proof, then bundles
-    /// everything together.
     #[instrument(name = "ivc_produce_proof_artifact", skip_all)]
     pub fn produce_proof_artifact<const T: usize, RP1, RP2>(
         &self,
@@ -1145,6 +1134,9 @@ where
         RP1: ROPair<<Cycle::C1 as PrimeCurveAffine>::Scalar, Config = MainGateConfig<T>>,
         RP2: ROPair<<Cycle::C2 as PrimeCurveAffine>::Scalar, Config = MainGateConfig<T>>,
     {
+        // --------------------------------------------------------------
+        // Primary decider proof.
+        // --------------------------------------------------------------
         let primary_decider_proof = {
             let _s = info_span!("primary_decider").entered();
             let mut transcript = RP2::OffCircuit::new(pp.secondary.params().ro_constant().clone());
@@ -1156,6 +1148,90 @@ where
             )?
         };
 
+        // --------------------------------------------------------------
+        // Secondary decider: gate + permutation, for accumulator and dangling.
+        // --------------------------------------------------------------
+        let _s_secondary = info_span!("secondary_decider").entered();
+
+        let secondary_ipa_params = IpaParams::from_ck(pp.secondary.arc_ck());
+        let k_secondary = pp.secondary.k_table_size() as usize;
+
+        let gate_params = build_gate_identity_params(pp.secondary.S(), k_secondary);
+
+        // Access PermutationData. Adjust this line to match your accessor.
+        let perm_data = &pp.secondary.S().permutation_data;
+        let perm_params = build_secondary_perm_params(pp.secondary.S(), perm_data, k_secondary);
+
+        // ----- Accumulator side -----
+        let acc_relaxed = &self.secondary.relaxed_trace;
+
+        let secondary_accumulator_gate_proof = {
+            let _s = info_span!("acc_gate").entered();
+            let mut transcript = RP1::OffCircuit::new(pp.primary.params().ro_constant().clone());
+            prove_secondary_gate_identity::<Cycle::C2>(
+                &gate_params,
+                acc_relaxed,
+                pp.secondary.S(),
+                &secondary_ipa_params,
+                &mut transcript,
+            )
+        };
+
+        let secondary_accumulator_perm_proof = {
+            let _s = info_span!("acc_perm").entered();
+            let mut transcript = RP1::OffCircuit::new(pp.primary.params().ro_constant().clone());
+            let instances: Vec<<Cycle::C2 as CurveAffine>::ScalarExt> =
+                acc_relaxed.U.consistency_markers.to_vec();
+            prove_secondary_permutation::<Cycle::C2>(
+                &perm_params,
+                &instances,
+                &acc_relaxed.W.W[0],
+                &acc_relaxed.U.W_commitments[0],
+                &secondary_ipa_params,
+                &mut transcript,
+            )
+        };
+
+        // ----- Dangling side -----
+        // Lift the dangling FoldablePlonkTrace to a relaxed view for gate proof.
+        let dangling_as_relaxed =
+            RelaxedPlonkTrace::from_regular(self.secondary_trace[0].clone(), k_secondary);
+
+        let secondary_dangling_gate_proof = {
+            let _s = info_span!("dangling_gate").entered();
+            let mut transcript = RP1::OffCircuit::new(pp.primary.params().ro_constant().clone());
+            prove_secondary_gate_identity::<Cycle::C2>(
+                &gate_params,
+                &dangling_as_relaxed,
+                pp.secondary.S(),
+                &secondary_ipa_params,
+                &mut transcript,
+            )
+        };
+
+        let secondary_dangling_perm_proof = {
+            let _s = info_span!("dangling_perm").entered();
+            let mut transcript = RP1::OffCircuit::new(pp.primary.params().ro_constant().clone());
+
+            // The dangling instance carries consistency markers.
+            let markers =
+                GetConsistencyMarkers::<{ CONSISTENCY_MARKERS_COUNT }, _>::get_consistency_markers(
+                    &self.secondary_trace[0].u,
+                );
+            let instances: Vec<<Cycle::C2 as CurveAffine>::ScalarExt> = markers.to_vec();
+
+            prove_secondary_permutation::<Cycle::C2>(
+                &perm_params,
+                &instances,
+                &self.secondary_trace[0].w.W[0],
+                &self.secondary_trace[0].u.W_commitments[0],
+                &secondary_ipa_params,
+                &mut transcript,
+            )
+        };
+
+        drop(_s_secondary);
+
         Ok(IvcProofArtifact {
             primary_relaxed_instance: self.primary.relaxed_trace.U.clone(),
             primary_decider_proof,
@@ -1163,18 +1239,25 @@ where
             primary_z_0: self.primary.z_0,
             primary_z_i: self.primary.z_i,
 
-            secondary_relaxed_trace: self.secondary.relaxed_trace.clone(),
+            secondary_relaxed_instance: self.secondary.relaxed_trace.U.clone(),
             secondary_pub_instances: self.secondary.pub_instances.clone(),
             secondary_z_0: self.secondary.z_0,
             secondary_z_i: self.secondary.z_i,
 
-            dangling_secondary_trace: self.secondary_trace[0].clone(),
+            dangling_secondary_instance: FoldablePlonkInstance::new(
+                self.secondary_trace[0].u.deref().clone(),
+            )
+            .expect("dangling instance is foldable"),
 
             num_steps: self.step,
+
+            secondary_accumulator_gate_proof,
+            secondary_accumulator_perm_proof,
+            secondary_dangling_gate_proof,
+            secondary_dangling_perm_proof,
         })
     }
 }
-
 // =====================================================================
 // External verification
 // =====================================================================
@@ -1229,101 +1312,143 @@ where
 {
     let mut errors = vec![];
 
-    // ----------------------------------------------------------------
-    // Step 1: Verify the primary accumulator via the succinct decider.
-    //
-    // The decider checks gate identity + permutation + witness binding
-    // + public-instance hash, all in O(c·n) verifier work that does
-    // not scale with the IVC step count.
-    // ----------------------------------------------------------------
+    // --------------------------------------------------------------
+    // Step 1: Primary decider verification.
+    // --------------------------------------------------------------
     {
         let _s = info_span!("primary_decider").entered();
         let mut transcript = RP2::OffCircuit::new(pp.secondary.params().ro_constant().clone());
-
-        VanillaFS::<C1, { CONSISTENCY_MARKERS_COUNT }>::verify_decider(
+        if let Err(e) = VanillaFS::<C1, { CONSISTENCY_MARKERS_COUNT }>::verify_decider(
             decider_vp,
             &artifact.primary_relaxed_instance,
             &artifact.primary_pub_instances,
             &artifact.primary_decider_proof,
             &mut transcript,
-        )
-        .map_err(|e| {
+        ) {
             errors.push(VerificationError::NotSat {
                 err: e,
                 is_primary: true,
                 is_relaxed: true,
             });
-        })
-        .ok();
-    }
-
-    // ----------------------------------------------------------------
-    // Step 2: Verify the secondary accumulator via native is_sat.
-    //
-    // Native is_sat checks gate identity, permutation, witness commit,
-    // and public-instance hash on the secondary side.  Cost: O(N_secondary),
-    // does not scale with IVC step count.
-    //
-    // The secondary witness is included in the artifact (no privacy
-    // requirement, and the secondary's circuit is fixed across the IVC,
-    // so its witness size is one-step-sized).
-    // ----------------------------------------------------------------
-    {
-        let _s = info_span!("secondary_native_is_sat").entered();
-
-        if let Err(err) = VanillaFS::<C2, { CONSISTENCY_MARKERS_COUNT }>::is_sat(
-            pp.secondary.ck(),
-            pp.secondary.S(),
-            &artifact.secondary_relaxed_trace,
-            &artifact.secondary_pub_instances,
-        ) {
-            errors.extend(err.into_iter().map(|err| VerificationError::NotSat {
-                err,
-                is_primary: false,
-                is_relaxed: true,
-            }));
         }
     }
 
-    // ----------------------------------------------------------------
-    // Step 3: Verify the dangling secondary trace.
-    //
-    // The dangling trace is the last fold step's secondary input that
-    // hasn't been folded into the accumulator yet.  It must satisfy
-    // the secondary's circuit natively (non-relaxed).
-    // ----------------------------------------------------------------
-    {
-        let _s = info_span!("dangling_secondary_sps").entered();
+    // --------------------------------------------------------------
+    // Secondary: gate + permutation proofs (no native is_sat).
+    // --------------------------------------------------------------
+    let secondary_ipa_params = IpaParams::from_ck(pp.secondary.arc_ck());
+    let k_secondary = pp.secondary.k_table_size() as usize;
 
-        if let Err(err) = pp.secondary.S().is_sat(
-            pp.secondary.ck(),
-            &mut RP1::OffCircuit::new(pp.primary.params().ro_constant().clone()),
-            &artifact.dangling_secondary_trace.u,
-            &artifact.dangling_secondary_trace.w,
+    let gate_params = build_gate_identity_params(
+        pp.secondary.S(),
+        k_secondary,
+    );
+
+    let perm_data = &pp.secondary.S().permutation_data;
+    let perm_params = build_secondary_perm_params(
+        pp.secondary.S(),
+        perm_data,
+        k_secondary,
+    );
+
+    // ----- Accumulator -----
+    {
+        let _s = info_span!("acc_gate").entered();
+        let mut transcript = RP1::OffCircuit::new(pp.primary.params().ro_constant().clone());
+        if let Err(err) = verify_secondary_gate_identity::<C2>(
+            &gate_params,
+            &artifact.secondary_relaxed_instance,
+            pp.secondary.S(),
+            &secondary_ipa_params,
+            &artifact.secondary_accumulator_gate_proof,
+            &mut transcript,
         ) {
             errors.push(VerificationError::NotSat {
-                err: err.into(),
+                err,
+                is_primary: false,
+                is_relaxed: true,
+            });
+        }
+    }
+
+    {
+        let _s = info_span!("acc_perm").entered();
+        let mut transcript = RP1::OffCircuit::new(pp.primary.params().ro_constant().clone());
+        let instances: Vec<C2::ScalarExt> =
+            artifact.secondary_relaxed_instance.consistency_markers.to_vec();
+        if let Err(err) = verify_secondary_permutation::<C2>(
+            &perm_params,
+            &instances,
+            &artifact.secondary_relaxed_instance.W_commitments[0],
+            &secondary_ipa_params,
+            &artifact.secondary_accumulator_perm_proof,
+            &mut transcript,
+        ) {
+            errors.push(VerificationError::NotSat {
+                err,
+                is_primary: false,
+                is_relaxed: true,
+            });
+        }
+    }
+
+    // ----- Dangling -----
+    let dangling_U = nifs::sangria::accumulator::RelaxedPlonkInstance::<
+        C2,
+        { CONSISTENCY_MARKERS_COUNT },
+    >::from(artifact.dangling_secondary_instance.clone());
+
+    {
+        let _s = info_span!("dangling_gate").entered();
+        let mut transcript = RP1::OffCircuit::new(pp.primary.params().ro_constant().clone());
+        if let Err(err) = verify_secondary_gate_identity::<C2>(
+            &gate_params,
+            &dangling_U,
+            pp.secondary.S(),
+            &secondary_ipa_params,
+            &artifact.secondary_dangling_gate_proof,
+            &mut transcript,
+        ) {
+            errors.push(VerificationError::NotSat {
+                err,
                 is_primary: false,
                 is_relaxed: false,
             });
         }
     }
 
-    // ----------------------------------------------------------------
-    // Step 4: Verify consistency markers.
-    //
-    // The accumulator's expected markers depend on:
-    //   - z_0, z_i  (claimed initial and final states)
-    //   - step number (num_steps)
-    //   - the "other side" accumulator (cross-reference)
-    //
-    // We recompute these and check against the dangling trace's
-    // consistency markers, which is where the chain currently terminates.
-    // ----------------------------------------------------------------
+    {
+        let _s = info_span!("dangling_perm").entered();
+        let mut transcript = RP1::OffCircuit::new(pp.primary.params().ro_constant().clone());
+
+        let markers = GetConsistencyMarkers::<
+            { CONSISTENCY_MARKERS_COUNT },
+            _,
+        >::get_consistency_markers(&artifact.dangling_secondary_instance);
+        let instances: Vec<C2::ScalarExt> = markers.to_vec();
+
+        if let Err(err) = verify_secondary_permutation::<C2>(
+            &perm_params,
+            &instances,
+            &artifact.dangling_secondary_instance.W_commitments[0],
+            &secondary_ipa_params,
+            &artifact.secondary_dangling_perm_proof,
+            &mut transcript,
+        ) {
+            errors.push(VerificationError::NotSat {
+                err,
+                is_primary: false,
+                is_relaxed: false,
+            });
+        }
+    }
+
+    // --------------------------------------------------------------
+    // Step 4: Consistency markers.
+    // --------------------------------------------------------------
     {
         let _s = info_span!("consistency_markers").entered();
 
-        // Primary's expected X0 marker: reconstructed from primary's z_0/z_i + secondary acc.
         let primary_x0_expected = ConsistencyMarkerComputation::<
             '_,
             A1,
@@ -1336,7 +1461,7 @@ where
             step: artifact.num_steps,
             z_0: &artifact.primary_z_0,
             z_i: &artifact.primary_z_i,
-            relaxed: &artifact.secondary_relaxed_trace.U,
+            relaxed: &artifact.secondary_relaxed_instance,
             limb_width: pp.secondary.params().limb_width(),
             limbs_count: pp.secondary.params().limbs_count(),
         }
@@ -1344,7 +1469,7 @@ where
             debug!("primary X0 verify at {}-step: {buf:?}", artifact.num_steps)
         });
 
-        let primary_x0_actual = get_consistency_marker_input(&artifact.dangling_secondary_trace.u);
+        let primary_x0_actual = get_consistency_marker_input(&artifact.dangling_secondary_instance);
         if primary_x0_expected != primary_x0_actual {
             errors.push(VerificationError::InstanceNotMatch {
                 index: 0,
@@ -1352,7 +1477,6 @@ where
             });
         }
 
-        // Secondary's expected X1 marker.
         let secondary_x1_expected = ConsistencyMarkerComputation::<
             '_,
             A2,
@@ -1370,14 +1494,10 @@ where
             limbs_count: pp.primary.params().limbs_count(),
         }
         .generate_with_inspect::<C1::Scalar>(|buf| {
-            debug!(
-                "secondary X1 verify at {}-step: {buf:?}",
-                artifact.num_steps
-            )
+            debug!("secondary X1 verify at {}-step: {buf:?}", artifact.num_steps)
         });
 
-        let secondary_x1_actual =
-            get_consistency_marker_output(&artifact.dangling_secondary_trace.u);
+        let secondary_x1_actual = get_consistency_marker_output(&artifact.dangling_secondary_instance);
         if secondary_x1_expected != secondary_x1_actual {
             errors.push(VerificationError::InstanceNotMatch {
                 index: 1,

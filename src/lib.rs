@@ -9,6 +9,7 @@ pub mod constants;
 pub mod digest;
 pub mod fft;
 pub mod gadgets;
+pub mod multilinear;
 pub mod ivc;
 pub mod main_gate;
 pub mod nifs;
