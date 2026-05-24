@@ -504,14 +504,14 @@ where
 // =====================================================================
 
 #[instrument(name = "verify_secondary_permutation_deferred", skip_all)]
-pub fn verify_secondary_permutation_deferred<C: CurveAffine>(
+pub fn verify_secondary_permutation_deferred<C: CurveAffine, RO: ROTrait<C::Base>>(
     params: &PermutationParams,
     instances: &[C::ScalarExt],
     U_W_commitment: &C,
     ipa_params: &IpaParams<C>,
     proof: &SecondaryPermutationProof<C>,
     transcript: &mut impl ROTrait<C::Base>,
-    accumulator: &mut MsmAccumulator<C>,
+    accumulator: &mut MsmAccumulator<C, RO>,
 ) -> Result<(), VerifyError>
 where
     C::Base: FromUniformBytes<64> + PrimeFieldBits,
@@ -522,7 +522,6 @@ where
 
     let ctx = verifier_prelude::<C>(params, instances, U_W_commitment, ipa_params, proof, transcript)?;
 
-    // Triple-batched IPA on z_commit → deferred check.
     let z_gens = &ipa_params.ck[..z_len];
     let z_deferred = ipa_verify_single_deferred(
         z_gens,
@@ -534,9 +533,8 @@ where
         &proof.z_triple_batched_opening,
         transcript,
     )?;
-    accumulator.add(z_deferred, transcript)?;
+    accumulator.add(z_deferred)?;  // no longer passes transcript
 
-    // Standalone U_W opening → deferred check.
     let unshifted_gens = &ipa_params.ck[..n_w];
     let cross_deferred = ipa_verify_single_deferred(
         unshifted_gens,
@@ -548,7 +546,7 @@ where
         &proof.cross_opening_W,
         transcript,
     )?;
-    accumulator.add(cross_deferred, transcript)?;
+    accumulator.add(cross_deferred)?;  // no longer passes transcript
 
     Ok(())
 }

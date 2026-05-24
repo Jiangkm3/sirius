@@ -5,7 +5,7 @@ use halo2_proofs::{
 };
 use sirius::{
     cyclefold_prelude::bn256::Bn256Cycle, fft::CurveAffine, halo2curves::{bn256, grumpkin}, ivc::{
-        SangriaIVC, StepCircuit, SynthesisError, sangria::incrementally_verifiable_computation::{IvcProofArtifact, verify_ivc_externally_deferred}, step_circuit::{AssignedCell, ConstraintSystem, Layouter, trivial}
+        SangriaIVC, StepCircuit, SynthesisError, sangria::incrementally_verifiable_computation::{IvcProofArtifact, verify_ivc_externally}, step_circuit::{AssignedCell, ConstraintSystem, Layouter, trivial}
     }, sangria_prelude::{
         CommitmentKey, PrimeField, bn256::{C1Affine, C1Scalar, C2Affine, C2Scalar, new_default_pp}
     }
@@ -266,7 +266,7 @@ fn main() {
 
     // Succint verification
     let verifying_start = Instant::now();
-    verify_ivc_externally_deferred(
+    verify_ivc_externally(
         &pp,
         &primary_decider_vp,
         &artifact,

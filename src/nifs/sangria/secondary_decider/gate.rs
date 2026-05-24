@@ -704,14 +704,14 @@ where
 // =====================================================================
 
 #[instrument(name = "verify_secondary_gate_identity_deferred", skip_all)]
-pub fn verify_secondary_gate_identity_deferred<C: CurveAffine>(
+pub fn verify_secondary_gate_identity_deferred<C: CurveAffine, RO: ROTrait<C::Base>>(
     params: &GateIdentityParams<C::ScalarExt>,
     U: &RelaxedPlonkInstance<C, CONSISTENCY_MARKERS_COUNT>,
     S: &PlonkStructure<C::ScalarExt>,
     ipa_params: &IpaParams<C>,
     proof: &SecondaryGateProof<C>,
     transcript: &mut impl ROTrait<C::Base>,
-    accumulator: &mut MsmAccumulator<C>,
+    accumulator: &mut MsmAccumulator<C, RO>,
 ) -> Result<(), VerifyError>
 where
     C::Base: FromUniformBytes<64> + PrimeFieldBits,
@@ -729,7 +729,7 @@ where
     )
 }
 
-fn verify_secondary_gate_identity_raw_deferred<C: CurveAffine>(
+fn verify_secondary_gate_identity_raw_deferred<C: CurveAffine, RO: ROTrait<C::Base>>(
     params: &GateIdentityParams<C::ScalarExt>,
     U: &RelaxedPlonkInstance<C, CONSISTENCY_MARKERS_COUNT>,
     selectors: &[Vec<bool>],
@@ -737,7 +737,7 @@ fn verify_secondary_gate_identity_raw_deferred<C: CurveAffine>(
     ipa_params: &IpaParams<C>,
     proof: &SecondaryGateProof<C>,
     transcript: &mut impl ROTrait<C::Base>,
-    accumulator: &mut MsmAccumulator<C>,
+    accumulator: &mut MsmAccumulator<C, RO>,
 ) -> Result<(), VerifyError>
 where
     C::Base: FromUniformBytes<64> + PrimeFieldBits,
@@ -752,30 +752,20 @@ where
         let gens = &ipa_params.ck[gen_start..gen_start + n];
 
         let deferred = ipa_verify_single_deferred(
-            gens,
-            gen_start,
-            &ipa_params.aux,
+            gens, gen_start, &ipa_params.aux,
             proof.advice_column_commitments[col_idx],
             proof.witness_evals[col_idx],
-            &ctx.b_eq,
-            opening,
-            transcript,
+            &ctx.b_eq, opening, transcript,
         )?;
-        accumulator.add(deferred, transcript)?;
+        accumulator.add(deferred)?;  // no transcript
     }
 
-    // E opening uses generators at offset 0.
     let e_deferred = ipa_verify_single_deferred(
-        &ipa_params.ck[..n],
-        0,
-        &ipa_params.aux,
-        U.E_commitment,
-        proof.e_eval,
-        &ctx.b_eq,
-        &proof.e_opening,
-        transcript,
+        &ipa_params.ck[..n], 0, &ipa_params.aux,
+        U.E_commitment, proof.e_eval,
+        &ctx.b_eq, &proof.e_opening, transcript,
     )?;
-    accumulator.add(e_deferred, transcript)?;
+    accumulator.add(e_deferred)?;  // no transcript
 
     Ok(())
 }

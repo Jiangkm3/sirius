@@ -22,7 +22,7 @@ use crate::{
         self,
         sangria::{
             FoldablePlonkInstance, GateDeciderProof, GateDeciderProverParam, GateDeciderVerifierParam, GetConsistencyMarkers, QueryLayout, VanillaFS, VerifyError, accumulator::{FoldablePlonkTrace, RelaxedPlonkTrace}, ipa::IpaParams, secondary_decider::{
-                SecondaryGateProof, SecondaryPermutationProof, build_gate_identity_params, gate::{build_secondary_perm_params, verify_secondary_gate_identity_deferred}, msm_accumulator::MsmAccumulator, permutation::verify_secondary_permutation_deferred, prove_secondary_gate_identity, prove_secondary_permutation, verify_secondary_gate_identity, verify_secondary_permutation
+                GateIdentityParams, PermutationParams, SecondaryGateProof, SecondaryPermutationProof, build_gate_identity_params, gate::{build_secondary_perm_params, verify_secondary_gate_identity_deferred}, msm_accumulator::MsmAccumulator, permutation::verify_secondary_permutation_deferred, prove_secondary_gate_identity, prove_secondary_permutation,
             }
         },
     },
@@ -1311,198 +1311,121 @@ where
     [<C1 as CurveAffine>::ScalarExt; A1]: Serialize,
     [<C2 as CurveAffine>::ScalarExt; A2]: Serialize,
 {
+    verify_ivc_externally_batched(pp, decider_vp, std::slice::from_ref(artifact))
+}
+
+// =====================================================================
+// Batched External verification
+// =====================================================================
+/// Verify a batch of IVC proof artifacts together.
+///
+/// All chunks share ONE `MsmAccumulator` for the secondary side, with ONE final
+/// MSM at the end. Cross-chunk soundness comes from the accumulator's internal
+/// transcript persisting across chunks.
+///
+/// The primary decider verification still runs per-chunk; that decider isn't
+/// deferred-friendly yet.
+#[instrument(name = "verify_ivc_externally_batched", skip_all)]
+pub fn verify_ivc_externally_batched<
+    const A1: usize,
+    const A2: usize,
+    const T: usize,
+    C1,
+    C2,
+    SC1,
+    SC2,
+    RP1,
+    RP2,
+>(
+    pp: &PublicParams<A1, A2, T, C1, C2, SC1, SC2, RP1, RP2>,
+    decider_vp: &GateDeciderVerifierParam<C1>,
+    artifacts: &[IvcProofArtifact<A1, A2, C1, C2>],
+) -> Result<(), Error>
+where
+    C1: CurveAffine<Base = <C2 as PrimeCurveAffine>::Scalar> + Serialize,
+    C2: CurveAffine<Base = <C1 as PrimeCurveAffine>::Scalar> + Serialize,
+    C1::ScalarExt: Serialize + WithSmallOrderMulGroup<3>,
+    C2::ScalarExt: Serialize + WithSmallOrderMulGroup<3>,
+    SC1: StepCircuit<A1, C1::Scalar>,
+    SC2: StepCircuit<A2, C2::Scalar>,
+    C1::Base: PrimeFieldBits + FromUniformBytes<64>,
+    C2::Base: PrimeFieldBits + FromUniformBytes<64>,
+    RP1: ROPair<C1::Scalar, Config = MainGateConfig<T>>,
+    RP2: ROPair<C2::Scalar, Config = MainGateConfig<T>>,
+    [<C1 as CurveAffine>::ScalarExt; A1]: Serialize,
+    [<C2 as CurveAffine>::ScalarExt; A2]: Serialize,
+{
+    if artifacts.is_empty() {
+        return Ok(());
+    }
+
     let mut errors = vec![];
 
-    // --------------------------------------------------------------
-    // Step 1: Primary decider verification.
-    // --------------------------------------------------------------
-    {
-        let _s = info_span!("primary_decider").entered();
-        let mut transcript = RP2::OffCircuit::new(pp.secondary.params().ro_constant().clone());
-        if let Err(e) = VanillaFS::<C1, { CONSISTENCY_MARKERS_COUNT }>::verify_decider(
-            decider_vp,
-            &artifact.primary_relaxed_instance,
-            &artifact.primary_pub_instances,
-            &artifact.primary_decider_proof,
-            &mut transcript,
-        ) {
-            errors.push(VerificationError::NotSat {
-                err: e,
-                is_primary: true,
-                is_relaxed: true,
-            });
-        }
-    }
-
-    // --------------------------------------------------------------
-    // Secondary: gate + permutation proofs (no native is_sat).
-    // --------------------------------------------------------------
+    // ----------------------------------------------------------------
+    // Set up shared resources used across all chunks.
+    // ----------------------------------------------------------------
     let secondary_ipa_params = IpaParams::from_ck(pp.secondary.arc_ck());
     let k_secondary = pp.secondary.k_table_size() as usize;
-
-    let gate_params = build_gate_identity_params(
-        pp.secondary.S(),
-        k_secondary,
-    );
+    let gate_params = build_gate_identity_params(pp.secondary.S(), k_secondary);
 
     let perm_data = &pp.secondary.S().permutation_data;
-    let perm_params = build_secondary_perm_params(
-        pp.secondary.S(),
-        perm_data,
-        k_secondary,
+    let perm_params = build_secondary_perm_params(pp.secondary.S(), &perm_data, k_secondary);
+    let max_gen_len = 1 << perm_params.k_z;
+
+    // The accumulator's internal transcript persists across all chunks.
+    let acc_internal_transcript =
+        RP1::OffCircuit::new(pp.primary.params().ro_constant().clone());
+    let mut secondary_msm_acc = MsmAccumulator::<C2, RP1::OffCircuit>::new(
+        &secondary_ipa_params.ck[..max_gen_len],
+        acc_internal_transcript,
     );
 
-    // ----- Accumulator -----
-    {
-        let _s = info_span!("acc_gate").entered();
-        let mut transcript = RP1::OffCircuit::new(pp.primary.params().ro_constant().clone());
-        if let Err(err) = verify_secondary_gate_identity::<C2>(
-            &gate_params,
-            &artifact.secondary_relaxed_instance,
-            pp.secondary.S(),
-            &secondary_ipa_params,
-            &artifact.secondary_accumulator_gate_proof,
-            &mut transcript,
+    // ----------------------------------------------------------------
+    // Per-chunk verification: primary decider + secondary deferred + markers.
+    // ----------------------------------------------------------------
+    for (chunk_idx, artifact) in artifacts.iter().enumerate() {
+        let _s = info_span!("chunk", chunk_idx).entered();
+
+        // Step 1: Primary decider (per-chunk, no batching yet).
+        if let Err(e) = verify_primary_decider::<A1, A2, T, C1, C2, SC1, SC2, RP1, RP2>(
+            pp, decider_vp, artifact,
         ) {
+            errors.extend(e);
+        }
+
+        // Step 2: Secondary deferred verifications, all into one accumulator.
+        if let Err(e) = verify_secondary_chunk_deferred(
+            pp,
+            artifact,
+            &secondary_ipa_params,
+            &gate_params,
+            &perm_params,
+            &mut secondary_msm_acc,
+        ) {
+            errors.extend(e);
+        }
+
+        // Step 3: Consistency markers (per-chunk).
+        if let Err(e) = verify_consistency_markers(pp, artifact) {
+            errors.extend(e);
+        }
+    }
+
+    // ----------------------------------------------------------------
+    // ONE final MSM covers all secondary IPAs across all chunks.
+    // ----------------------------------------------------------------
+    {
+        let _s = info_span!("final_msm").entered();
+        debug!(
+            "finalizing accumulator with {} queued IPAs across {} chunks",
+            secondary_msm_acc.num_queued(),
+            artifacts.len()
+        );
+        if let Err(err) = secondary_msm_acc.finalize() {
             errors.push(VerificationError::NotSat {
                 err,
                 is_primary: false,
                 is_relaxed: true,
-            });
-        }
-    }
-
-    {
-        let _s = info_span!("acc_perm").entered();
-        let mut transcript = RP1::OffCircuit::new(pp.primary.params().ro_constant().clone());
-        let instances: Vec<C2::ScalarExt> =
-            artifact.secondary_relaxed_instance.consistency_markers.to_vec();
-        if let Err(err) = verify_secondary_permutation::<C2>(
-            &perm_params,
-            &instances,
-            &artifact.secondary_relaxed_instance.W_commitments[0],
-            &secondary_ipa_params,
-            &artifact.secondary_accumulator_perm_proof,
-            &mut transcript,
-        ) {
-            errors.push(VerificationError::NotSat {
-                err,
-                is_primary: false,
-                is_relaxed: true,
-            });
-        }
-    }
-
-    // ----- Dangling -----
-    let dangling_U = nifs::sangria::accumulator::RelaxedPlonkInstance::<
-        C2,
-        { CONSISTENCY_MARKERS_COUNT },
-    >::from(artifact.dangling_secondary_instance.clone());
-
-    {
-        let _s = info_span!("dangling_gate").entered();
-        let mut transcript = RP1::OffCircuit::new(pp.primary.params().ro_constant().clone());
-        if let Err(err) = verify_secondary_gate_identity::<C2>(
-            &gate_params,
-            &dangling_U,
-            pp.secondary.S(),
-            &secondary_ipa_params,
-            &artifact.secondary_dangling_gate_proof,
-            &mut transcript,
-        ) {
-            errors.push(VerificationError::NotSat {
-                err,
-                is_primary: false,
-                is_relaxed: false,
-            });
-        }
-    }
-
-    {
-        let _s = info_span!("dangling_perm").entered();
-        let mut transcript = RP1::OffCircuit::new(pp.primary.params().ro_constant().clone());
-
-        let markers = GetConsistencyMarkers::<
-            { CONSISTENCY_MARKERS_COUNT },
-            _,
-        >::get_consistency_markers(&artifact.dangling_secondary_instance);
-        let instances: Vec<C2::ScalarExt> = markers.to_vec();
-
-        if let Err(err) = verify_secondary_permutation::<C2>(
-            &perm_params,
-            &instances,
-            &artifact.dangling_secondary_instance.W_commitments[0],
-            &secondary_ipa_params,
-            &artifact.secondary_dangling_perm_proof,
-            &mut transcript,
-        ) {
-            errors.push(VerificationError::NotSat {
-                err,
-                is_primary: false,
-                is_relaxed: false,
-            });
-        }
-    }
-
-    // --------------------------------------------------------------
-    // Step 4: Consistency markers.
-    // --------------------------------------------------------------
-    {
-        let _s = info_span!("consistency_markers").entered();
-
-        let primary_x0_expected = ConsistencyMarkerComputation::<
-            '_,
-            A1,
-            C2,
-            RP1::OffCircuit,
-            { CONSISTENCY_MARKERS_COUNT },
-        > {
-            random_oracle_constant: pp.primary.params().ro_constant().clone(),
-            public_params_hash: &pp.digest_2(),
-            step: artifact.num_steps,
-            z_0: &artifact.primary_z_0,
-            z_i: &artifact.primary_z_i,
-            relaxed: &artifact.secondary_relaxed_instance,
-            limb_width: pp.secondary.params().limb_width(),
-            limbs_count: pp.secondary.params().limbs_count(),
-        }
-        .generate_with_inspect::<C2::Scalar>(|buf| {
-            debug!("primary X0 verify at {}-step: {buf:?}", artifact.num_steps)
-        });
-
-        let primary_x0_actual = get_consistency_marker_input(&artifact.dangling_secondary_instance);
-        if primary_x0_expected != primary_x0_actual {
-            errors.push(VerificationError::InstanceNotMatch {
-                index: 0,
-                is_primary: true,
-            });
-        }
-
-        let secondary_x1_expected = ConsistencyMarkerComputation::<
-            '_,
-            A2,
-            C1,
-            RP2::OffCircuit,
-            { CONSISTENCY_MARKERS_COUNT },
-        > {
-            random_oracle_constant: pp.secondary.params().ro_constant().clone(),
-            public_params_hash: &pp.digest_1(),
-            step: artifact.num_steps,
-            z_0: &artifact.secondary_z_0,
-            z_i: &artifact.secondary_z_i,
-            relaxed: &artifact.primary_relaxed_instance,
-            limb_width: pp.primary.params().limb_width(),
-            limbs_count: pp.primary.params().limbs_count(),
-        }
-        .generate_with_inspect::<C1::Scalar>(|buf| {
-            debug!("secondary X1 verify at {}-step: {buf:?}", artifact.num_steps)
-        });
-
-        let secondary_x1_actual = get_consistency_marker_output(&artifact.dangling_secondary_instance);
-        if secondary_x1_expected != secondary_x1_actual {
-            errors.push(VerificationError::InstanceNotMatch {
-                index: 1,
-                is_primary: false,
             });
         }
     }
@@ -1515,9 +1438,10 @@ where
 }
 
 // =====================================================================
-// Deferred External verification
+// Batched verification helpers
 // =====================================================================
-pub fn verify_ivc_externally_deferred<
+/// Verify the primary side's decider proof for one chunk.
+fn verify_primary_decider<
     const A1: usize,
     const A2: usize,
     const T: usize,
@@ -1531,7 +1455,61 @@ pub fn verify_ivc_externally_deferred<
     pp: &PublicParams<A1, A2, T, C1, C2, SC1, SC2, RP1, RP2>,
     decider_vp: &GateDeciderVerifierParam<C1>,
     artifact: &IvcProofArtifact<A1, A2, C1, C2>,
-) -> Result<(), Error>
+) -> Result<(), Vec<VerificationError>>
+where
+    C1: CurveAffine<Base = <C2 as PrimeCurveAffine>::Scalar> + Serialize,
+    C2: CurveAffine<Base = <C1 as PrimeCurveAffine>::Scalar> + Serialize,
+    C1::ScalarExt: Serialize + WithSmallOrderMulGroup<3>,
+    C2::ScalarExt: Serialize + WithSmallOrderMulGroup<3>,
+    SC1: StepCircuit<A1, C1::Scalar>,
+    SC2: StepCircuit<A2, C2::Scalar>,
+    C1::Base: PrimeFieldBits + FromUniformBytes<64>,
+    C2::Base: PrimeFieldBits + FromUniformBytes<64>,
+    RP1: ROPair<C1::Scalar, Config = MainGateConfig<T>>,
+    RP2: ROPair<C2::Scalar, Config = MainGateConfig<T>>,
+    [<C1 as CurveAffine>::ScalarExt; A1]: Serialize,
+    [<C2 as CurveAffine>::ScalarExt; A2]: Serialize,
+{
+    let _s = info_span!("primary_decider").entered();
+    let mut transcript = RP2::OffCircuit::new(pp.secondary.params().ro_constant().clone());
+
+    VanillaFS::<C1, { CONSISTENCY_MARKERS_COUNT }>::verify_decider(
+        decider_vp,
+        &artifact.primary_relaxed_instance,
+        &artifact.primary_pub_instances,
+        &artifact.primary_decider_proof,
+        &mut transcript,
+    )
+    .map_err(|err| {
+        vec![VerificationError::NotSat {
+            err,
+            is_primary: true,
+            is_relaxed: true,
+        }]
+    })
+}
+
+/// Verify the secondary side for one chunk in deferred mode.
+/// All 4 IPA-using checks (acc gate, acc perm, dangling gate, dangling perm)
+/// push their deferred checks into the shared accumulator.
+fn verify_secondary_chunk_deferred<
+    const A1: usize,
+    const A2: usize,
+    const T: usize,
+    C1,
+    C2,
+    SC1,
+    SC2,
+    RP1,
+    RP2,
+>(
+    pp: &PublicParams<A1, A2, T, C1, C2, SC1, SC2, RP1, RP2>,
+    artifact: &IvcProofArtifact<A1, A2, C1, C2>,
+    secondary_ipa_params: &IpaParams<C2>,
+    gate_params: &GateIdentityParams<C2::ScalarExt>,
+    perm_params: &PermutationParams,
+    accumulator: &mut MsmAccumulator<C2, RP1::OffCircuit>,
+) -> Result<(), Vec<VerificationError>>
 where
     C1: CurveAffine<Base = <C2 as PrimeCurveAffine>::Scalar> + Serialize,
     C2: CurveAffine<Base = <C1 as PrimeCurveAffine>::Scalar> + Serialize,
@@ -1548,51 +1526,18 @@ where
 {
     let mut errors = vec![];
 
-    // Primary decider (BN254, separate curve from secondary).
-    {
-        let _s = info_span!("primary_decider").entered();
-        let mut transcript = RP2::OffCircuit::new(pp.secondary.params().ro_constant().clone());
-        // Primary verifier could ALSO use a deferred MSM accumulator (over C1 generators).
-        // For Phase 1, leave it as-is (it's only ~3s); optimize later if needed.
-        if let Err(e) = VanillaFS::<C1, { CONSISTENCY_MARKERS_COUNT }>::verify_decider(
-            decider_vp,
-            &artifact.primary_relaxed_instance,
-            &artifact.primary_pub_instances,
-            &artifact.primary_decider_proof,
-            &mut transcript,
-        ) {
-            errors.push(VerificationError::NotSat {
-                err: e,
-                is_primary: true,
-                is_relaxed: true,
-            });
-        }
-    }
-
-    // Secondary side: collect ALL IPA deferred checks into one accumulator.
-    let k_secondary = pp.secondary.k_table_size() as usize;
-    let gate_params = build_gate_identity_params(pp.secondary.S(), k_secondary);
-    let perm_data = &pp.secondary.S().permutation_data;
-    let perm_params = build_secondary_perm_params(pp.secondary.S(), &perm_data, k_secondary);
-
-    let secondary_ipa_params = IpaParams::from_ck(pp.secondary.arc_ck());
-    let max_gen_len = 1 << perm_params.k_z;
-    let mut secondary_msm_acc = MsmAccumulator::<C2>::new(
-        &secondary_ipa_params.ck[..max_gen_len],
-    );
-
-    // Accumulator side (relaxed accumulator).
+    // ----- Accumulator side (relaxed). -----
     {
         let _s = info_span!("acc_gate").entered();
         let mut transcript = RP1::OffCircuit::new(pp.primary.params().ro_constant().clone());
-        if let Err(err) = verify_secondary_gate_identity_deferred::<C2>(
-            &gate_params,
+        if let Err(err) = verify_secondary_gate_identity_deferred(
+            gate_params,
             &artifact.secondary_relaxed_instance,
             pp.secondary.S(),
-            &secondary_ipa_params,
+            secondary_ipa_params,
             &artifact.secondary_accumulator_gate_proof,
             &mut transcript,
-            &mut secondary_msm_acc,
+            accumulator,
         ) {
             errors.push(VerificationError::NotSat {
                 err,
@@ -1601,20 +1546,21 @@ where
             });
         }
     }
-
     {
         let _s = info_span!("acc_perm").entered();
         let mut transcript = RP1::OffCircuit::new(pp.primary.params().ro_constant().clone());
-        let instances: Vec<C2::ScalarExt> =
-            artifact.secondary_relaxed_instance.consistency_markers.to_vec();
-        if let Err(err) = verify_secondary_permutation_deferred::<C2>(
-            &perm_params,
+        let instances: Vec<C2::ScalarExt> = artifact
+            .secondary_relaxed_instance
+            .consistency_markers
+            .to_vec();
+        if let Err(err) = verify_secondary_permutation_deferred(
+            perm_params,
             &instances,
             &artifact.secondary_relaxed_instance.W_commitments[0],
-            &secondary_ipa_params,
+            secondary_ipa_params,
             &artifact.secondary_accumulator_perm_proof,
             &mut transcript,
-            &mut secondary_msm_acc,
+            accumulator,
         ) {
             errors.push(VerificationError::NotSat {
                 err,
@@ -1624,22 +1570,23 @@ where
         }
     }
 
-    // Dangling side: same pattern.
-    let dangling_U = nifs::sangria::accumulator::RelaxedPlonkInstance::<C2, { CONSISTENCY_MARKERS_COUNT }>::from(
-        artifact.dangling_secondary_instance.clone(),
-    );
+    // ----- Dangling side. -----
+    let dangling_U = nifs::sangria::accumulator::RelaxedPlonkInstance::<
+        C2,
+        { CONSISTENCY_MARKERS_COUNT },
+    >::from(artifact.dangling_secondary_instance.clone());
 
     {
         let _s = info_span!("dangling_gate").entered();
         let mut transcript = RP1::OffCircuit::new(pp.primary.params().ro_constant().clone());
-        if let Err(err) = verify_secondary_gate_identity_deferred::<C2>(
-            &gate_params,
+        if let Err(err) = verify_secondary_gate_identity_deferred(
+            gate_params,
             &dangling_U,
             pp.secondary.S(),
-            &secondary_ipa_params,
+            secondary_ipa_params,
             &artifact.secondary_dangling_gate_proof,
             &mut transcript,
-            &mut secondary_msm_acc,
+            accumulator,
         ) {
             errors.push(VerificationError::NotSat {
                 err,
@@ -1648,21 +1595,21 @@ where
             });
         }
     }
-
     {
         let _s = info_span!("dangling_perm").entered();
         let mut transcript = RP1::OffCircuit::new(pp.primary.params().ro_constant().clone());
-        let markers = GetConsistencyMarkers::<{ CONSISTENCY_MARKERS_COUNT }, _>::get_consistency_markers(
-            &artifact.dangling_secondary_instance,
-        );
-        if let Err(err) = verify_secondary_permutation_deferred::<C2>(
-            &perm_params,
+        let markers = GetConsistencyMarkers::<
+            { CONSISTENCY_MARKERS_COUNT },
+            _,
+        >::get_consistency_markers(&artifact.dangling_secondary_instance);
+        if let Err(err) = verify_secondary_permutation_deferred(
+            perm_params,
             &markers.to_vec(),
             &artifact.dangling_secondary_instance.W_commitments[0],
-            &secondary_ipa_params,
+            secondary_ipa_params,
             &artifact.secondary_dangling_perm_proof,
             &mut transcript,
-            &mut secondary_msm_acc,
+            accumulator,
         ) {
             errors.push(VerificationError::NotSat {
                 err,
@@ -1672,78 +1619,106 @@ where
         }
     }
 
-    // Finalize: ONE MSM check covers all secondary IPAs.
-    {
-        let _s = info_span!("final_msm").entered();
-        if let Err(err) = secondary_msm_acc.finalize() {
-            errors.push(VerificationError::NotSat {
-                err,
-                is_primary: false,
-                is_relaxed: true,
-            });
-        }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+/// Verify the consistency markers (cross-curve binding) for one chunk.
+/// This is the same logic as the per-chunk verifier's markers check, extracted
+/// into a helper for reuse.
+fn verify_consistency_markers<
+    const A1: usize,
+    const A2: usize,
+    const T: usize,
+    C1,
+    C2,
+    SC1,
+    SC2,
+    RP1,
+    RP2,
+>(
+    pp: &PublicParams<A1, A2, T, C1, C2, SC1, SC2, RP1, RP2>,
+    artifact: &IvcProofArtifact<A1, A2, C1, C2>,
+) -> Result<(), Vec<VerificationError>>
+where
+    C1: CurveAffine<Base = <C2 as PrimeCurveAffine>::Scalar> + Serialize,
+    C2: CurveAffine<Base = <C1 as PrimeCurveAffine>::Scalar> + Serialize,
+    C1::ScalarExt: Serialize + WithSmallOrderMulGroup<3>,
+    C2::ScalarExt: Serialize + WithSmallOrderMulGroup<3>,
+    SC1: StepCircuit<A1, C1::Scalar>,
+    SC2: StepCircuit<A2, C2::Scalar>,
+    C1::Base: PrimeFieldBits + FromUniformBytes<64>,
+    C2::Base: PrimeFieldBits + FromUniformBytes<64>,
+    RP1: ROPair<C1::Scalar, Config = MainGateConfig<T>>,
+    RP2: ROPair<C2::Scalar, Config = MainGateConfig<T>>,
+    [<C1 as CurveAffine>::ScalarExt; A1]: Serialize,
+    [<C2 as CurveAffine>::ScalarExt; A2]: Serialize,
+{
+    let _s = info_span!("consistency_markers").entered();
+    let mut errors = vec![];
+
+    let primary_x0_expected = ConsistencyMarkerComputation::<
+        '_,
+        A1,
+        C2,
+        RP1::OffCircuit,
+        { CONSISTENCY_MARKERS_COUNT },
+    > {
+        random_oracle_constant: pp.primary.params().ro_constant().clone(),
+        public_params_hash: &pp.digest_2(),
+        step: artifact.num_steps,
+        z_0: &artifact.primary_z_0,
+        z_i: &artifact.primary_z_i,
+        relaxed: &artifact.secondary_relaxed_instance,
+        limb_width: pp.secondary.params().limb_width(),
+        limbs_count: pp.secondary.params().limbs_count(),
+    }
+    .generate_with_inspect::<C2::Scalar>(|buf| {
+        debug!("primary X0 verify at {}-step: {buf:?}", artifact.num_steps)
+    });
+
+    let primary_x0_actual = get_consistency_marker_input(&artifact.dangling_secondary_instance);
+    if primary_x0_expected != primary_x0_actual {
+        errors.push(VerificationError::InstanceNotMatch {
+            index: 0,
+            is_primary: true,
+        });
     }
 
-    // Consistency markers check (unchanged).
-    {
-        let _s = info_span!("consistency_markers").entered();
+    let secondary_x1_expected = ConsistencyMarkerComputation::<
+        '_,
+        A2,
+        C1,
+        RP2::OffCircuit,
+        { CONSISTENCY_MARKERS_COUNT },
+    > {
+        random_oracle_constant: pp.secondary.params().ro_constant().clone(),
+        public_params_hash: &pp.digest_1(),
+        step: artifact.num_steps,
+        z_0: &artifact.secondary_z_0,
+        z_i: &artifact.secondary_z_i,
+        relaxed: &artifact.primary_relaxed_instance,
+        limb_width: pp.primary.params().limb_width(),
+        limbs_count: pp.primary.params().limbs_count(),
+    }
+    .generate_with_inspect::<C1::Scalar>(|buf| {
+        debug!("secondary X1 verify at {}-step: {buf:?}", artifact.num_steps)
+    });
 
-        let primary_x0_expected = ConsistencyMarkerComputation::<
-            '_,
-            A1,
-            C2,
-            RP1::OffCircuit,
-            { CONSISTENCY_MARKERS_COUNT },
-        > {
-            random_oracle_constant: pp.primary.params().ro_constant().clone(),
-            public_params_hash: &pp.digest_2(),
-            step: artifact.num_steps,
-            z_0: &artifact.primary_z_0,
-            z_i: &artifact.primary_z_i,
-            relaxed: &artifact.secondary_relaxed_instance,
-            limb_width: pp.secondary.params().limb_width(),
-            limbs_count: pp.secondary.params().limbs_count(),
-        }
-        .generate_with_inspect::<C2::Scalar>(|buf| {
-            debug!("primary X0 verify at {}-step: {buf:?}", artifact.num_steps)
+    let secondary_x1_actual = get_consistency_marker_output(&artifact.dangling_secondary_instance);
+    if secondary_x1_expected != secondary_x1_actual {
+        errors.push(VerificationError::InstanceNotMatch {
+            index: 1,
+            is_primary: false,
         });
-
-        let primary_x0_actual = get_consistency_marker_input(&artifact.dangling_secondary_instance);
-        if primary_x0_expected != primary_x0_actual {
-            errors.push(VerificationError::InstanceNotMatch {
-                index: 0,
-                is_primary: true,
-            });
-        }
-
-        let secondary_x1_expected = ConsistencyMarkerComputation::<
-            '_,
-            A2,
-            C1,
-            RP2::OffCircuit,
-            { CONSISTENCY_MARKERS_COUNT },
-        > {
-            random_oracle_constant: pp.secondary.params().ro_constant().clone(),
-            public_params_hash: &pp.digest_1(),
-            step: artifact.num_steps,
-            z_0: &artifact.secondary_z_0,
-            z_i: &artifact.secondary_z_i,
-            relaxed: &artifact.primary_relaxed_instance,
-            limb_width: pp.primary.params().limb_width(),
-            limbs_count: pp.primary.params().limbs_count(),
-        }
-        .generate_with_inspect::<C1::Scalar>(|buf| {
-            debug!("secondary X1 verify at {}-step: {buf:?}", artifact.num_steps)
-        });
-
-        let secondary_x1_actual = get_consistency_marker_output(&artifact.dangling_secondary_instance);
-        if secondary_x1_expected != secondary_x1_actual {
-            errors.push(VerificationError::InstanceNotMatch {
-                index: 1,
-                is_primary: false,
-            });
-        }
     }
 
-    if errors.is_empty() { Ok(()) } else { Err(Error::VerifyFailed(errors)) }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
 }
