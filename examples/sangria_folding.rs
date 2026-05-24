@@ -4,13 +4,13 @@ use halo2_proofs::{
     poly::Rotation,
 };
 use sirius::{
-    cyclefold_prelude::bn256::Bn256Cycle, fft::CurveAffine, ivc::{
-        SangriaIVC, StepCircuit, SynthesisError, sangria::incrementally_verifiable_computation::verify_ivc_externally, step_circuit::{AssignedCell, ConstraintSystem, Layouter, trivial}
+    cyclefold_prelude::bn256::Bn256Cycle, fft::CurveAffine, halo2curves::{bn256, grumpkin}, ivc::{
+        SangriaIVC, StepCircuit, SynthesisError, sangria::incrementally_verifiable_computation::{IvcProofArtifact, verify_ivc_externally_deferred}, step_circuit::{AssignedCell, ConstraintSystem, Layouter, trivial}
     }, sangria_prelude::{
         CommitmentKey, PrimeField, bn256::{C1Affine, C1Scalar, C2Affine, C2Scalar, new_default_pp}
     }
 };
-use std::{array, io, path::Path};
+use std::{array, fs::File, io::{self, Read, Write}, path::Path, time::Instant};
 
 // ARITY is now 2: We pass two values (e.g., a 'sum' and a 'product') across steps.
 const ARITY: usize = 2;
@@ -146,17 +146,15 @@ pub fn setup_keys<const COMMITMENT_KEY_SIZE: usize, C1: CurveAffine, C2: CurveAf
 }
 
 fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter("info,sirius=warn")
-        .init();
+    const ARTIFACT_PATH: &str = "artifact.data";
 
     let sc1_template = MyStepCircuit {
         private_inputs: [C1Scalar::from(0); 2],
     };
     let sc2 = trivial::Circuit::<1, C2Scalar>::default();
-
-    let (pk, sk) = setup_keys::<COMMITMENT_KEY_SIZE, C1Affine, C2Affine>().unwrap();
-
+    let (pk, sk) =
+        setup_keys::<COMMITMENT_KEY_SIZE, C1Affine, C2Affine>()
+            .unwrap();
     let pp = new_default_pp::<ARITY, _, 1, _>(
         TABLE_SIZE as u32,
         pk,
@@ -166,54 +164,117 @@ fn main() {
         &sc2,
     );
 
-    // Initial Public State: [Sum=0, Product=1]
-    let z0_primary = [C1Scalar::from(0), C1Scalar::from(1)];
-    let z0_secondary = [C2Scalar::from(0)];
+    let (primary_decider_pp, primary_decider_vp) =
+        SangriaIVC::<ARITY, 1, Bn256Cycle, _, _>::decider_setup(&pp)
+            .unwrap();
 
-    // Data for 3 steps: Each row has 2 private values
-    let inputs = vec![
-        [C1Scalar::from(5), C1Scalar::from(2)],  // Step 1
-        [C1Scalar::from(10), C1Scalar::from(3)], // Step 2
-        [C1Scalar::from(1), C1Scalar::from(10)], // Step 3
-    ];
+    // Try loading existing artifact first
+    let artifact = if Path::new(ARTIFACT_PATH).exists() {
+        println!("Found existing artifact, loading...");
 
-    let folding_start = std::time::Instant::now();
-    let (primary_decider_pp, primary_decider_vp) = SangriaIVC::<ARITY, 1, Bn256Cycle, _, _>::decider_setup(&pp).unwrap();
-    let mut ivc =
-        SangriaIVC::<ARITY, 1, Bn256Cycle, _, _>::new(&pp, &sc1_template, z0_primary, &sc2, z0_secondary, true).unwrap();
+        let load_start = Instant::now();
+        let mut file = File::open(ARTIFACT_PATH)
+            .expect("failed to open artifact.data");
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .expect("failed to read artifact.data");
+        let artifact: IvcProofArtifact<ARITY, 1, bn256::G1Affine, grumpkin::G1Affine> =
+            bincode::deserialize(&bytes)
+                .expect("failed to deserialize artifact");
+        println!(
+            "Artifact loaded in {} ms",
+            load_start.elapsed().as_millis()
+        );
+        artifact
+    } else {
+        println!("No artifact found. Generating new one...");
 
-    for (i, val) in inputs.into_iter().enumerate() {
-        let step_circuit = MyStepCircuit {
-            private_inputs: val,
-        };
-        ivc.fold_step(&pp, &step_circuit, &sc2).unwrap();
+        // Initial state
+        let z0_primary = [C1Scalar::from(0), C1Scalar::from(1)];
+        let z0_secondary = [C2Scalar::from(0)];
+        let inputs = vec![
+            [C1Scalar::from(5), C1Scalar::from(2)],
+            [C1Scalar::from(10), C1Scalar::from(3)],
+            [C1Scalar::from(1), C1Scalar::from(10)],
+        ];
+        let folding_start = Instant::now();
+        let mut ivc =
+            SangriaIVC::<ARITY, 1, Bn256Cycle, _, _>::new(
+                &pp,
+                &sc1_template,
+                z0_primary,
+                &sc2,
+                z0_secondary,
+                true,
+            )
+            .unwrap();
+        for (i, val) in inputs.into_iter().enumerate() {
+            let step_circuit = MyStepCircuit {
+                private_inputs: val,
+            };
+            ivc.fold_step(&pp, &step_circuit, &sc2)
+                .unwrap();
+            println!(
+                "Step {} output state: {:?}",
+                i + 1,
+                ivc.primary_zi()
+            );
+        }
+        println!(
+            "Total folding time: {} ms",
+            folding_start.elapsed().as_millis()
+        );
 
-        println!("Step {} output state: {:?}", i + 1, ivc.primary_zi());
-    }
-    let folding_elapsed = folding_start.elapsed();
-    println!("Total folding time: {} ms", folding_elapsed.as_millis());
+        let deciding_start = Instant::now();
+        let artifact = ivc
+            .produce_proof_artifact(&pp, &primary_decider_pp)
+            .unwrap();
+        println!(
+            "Deciding time: {} ms",
+            deciding_start.elapsed().as_millis()
+        );
 
-    // After folding completes:
-    let deciding_start = std::time::Instant::now();
-    let artifact = ivc.produce_proof_artifact(&pp, &primary_decider_pp).unwrap();
-    let deciding_elapsed = deciding_start.elapsed();
-    println!("Deciding time: {} ms", deciding_elapsed.as_millis());
+        // Verbose checker
+        let sat_start = std::time::Instant::now();
+        ivc.verify(&pp).expect("Verification failed");
+        let sat_elapsed = sat_start.elapsed();
+        println!("Satisfiability check time: {} ms", sat_elapsed.as_millis());
 
-    // Verbose checker
-    let sat_start = std::time::Instant::now();
-    ivc.verify(&pp).expect("Verification failed");
-    let sat_elapsed = sat_start.elapsed();
-    println!("Satisfiability check time: {} ms", sat_elapsed.as_millis());
+        // Serialize artifact
+        println!("Writing artifact to disk...");
+        let serialized =
+            bincode::serialize(&artifact)
+                .expect("failed to serialize artifact");
+        let mut file = File::create(ARTIFACT_PATH)
+            .expect("failed to create artifact.data");
+        file.write_all(&serialized)
+            .expect("failed to write artifact.data");
+        println!("Artifact written to {}", ARTIFACT_PATH);
 
-    // Succinct checker
-    let verifying_start = std::time::Instant::now();
+        artifact
+    };
+
     let (primary_size, secondary_size) = artifact.get_sizes();
-    println!("Primary size: {} kb, Secondary size: {} kb, Total size: {} kb", primary_size as f64 / 1024.0, secondary_size as f64 / 1024.0, (primary_size + secondary_size) as f64 / 1024.0);
-    verify_ivc_externally(&pp, &primary_decider_vp, &artifact).expect("Verification failed");
-    let verifying_elapsed = verifying_start.elapsed();
-    println!("Verifying time: {} ms", verifying_elapsed.as_millis());
+    println!(
+        "Primary size: {:<.2} kb\n\
+         Secondary size: {:<.2} kb\n\
+         Total size: {:<.2} kb",
+        primary_size as f64 / 1024.0,
+        secondary_size as f64 / 1024.0,
+        (primary_size + secondary_size) as f64 / 1024.0,
+    );
 
+    // Succint verification
+    let verifying_start = Instant::now();
+    verify_ivc_externally_deferred(
+        &pp,
+        &primary_decider_vp,
+        &artifact,
+    )
+    .expect("Verification failed");
+    println!(
+        "Deferred verifying time: {} ms",
+        verifying_start.elapsed().as_millis()
+    );
     println!("External verification successful!");
-
-    println!("Gate decider successful!");
 }

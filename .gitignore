@@ -8,3 +8,4 @@
 .cache
 tags
 srs_cache/*
+*.data

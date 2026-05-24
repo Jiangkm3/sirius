@@ -8,6 +8,7 @@
 
 pub mod eval_expr;
 pub mod gate;
+pub mod msm_accumulator;
 pub mod permutation;
 
 pub use gate::{

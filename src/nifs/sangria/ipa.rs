@@ -4,6 +4,7 @@ use crate::ff::{Field, FromUniformBytes, PrimeField};
 use crate::group::Curve;
 use crate::nifs::sangria::VerifyError;
 use halo2_proofs::arithmetic::{best_multiexp, CurveAffine, CurveExt};
+use halo2_proofs::halo2curves::group::Group;
 use rayon::iter::{
     IndexedParallelIterator, IntoParallelRefIterator, IntoParallelRefMutIterator, ParallelIterator,
 };
@@ -16,13 +17,16 @@ use crate::{commitment::CommitmentKey, constants::NUM_CHALLENGE_BITS, poseidon::
 // =====================================================================
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(bound(serialize = "
+#[serde(
+    bound(serialize = "
     C: Serialize,
     C::ScalarExt: Serialize,
-"), bound(deserialize = "
+"),
+    bound(deserialize = "
     C: Deserialize<'de>,
     C::ScalarExt: Deserialize<'de>,
-"))]
+")
+)]
 pub struct IpaProof<C: CurveAffine> {
     /// The (L, R) pairs from each of the log₂(n) rounds.
     pub rounds: Vec<(C, C)>,
@@ -105,7 +109,7 @@ where
     C::Base: FromUniformBytes<64>,
 {
     debug_assert_eq!(f.len(), b.len());
-    debug_assert_eq!(f.len(), generators.len());
+    debug_assert!(f.len() <= generators.len());
     debug_assert!(f.len().is_power_of_two());
     let n = f.len();
     assert!(n.is_power_of_two(), "IPA requires power-of-2 length");
@@ -230,7 +234,7 @@ pub fn ipa_verify_single_with_generators<C: CurveAffine>(
 where
     C::Base: FromUniformBytes<64>,
 {
-    debug_assert_eq!(b.len(), generators.len());
+    debug_assert!(b.len() <= generators.len());
     debug_assert!(b.len().is_power_of_two());
     let k = proof.rounds.len();
     let n = 1 << k;
@@ -280,6 +284,115 @@ where
             error: format!("c': {:?}, expected: {:?}", c_prime, expected),
         })
     }
+}
+
+// =====================================================================
+// Verifier: batching & deferred verifications
+// =====================================================================
+
+/// The result of an IPA verification's deferred phase.
+///
+/// Contains the data needed to perform the final MSM check, batched with other IPAs.
+#[derive(Clone, Debug)]
+pub struct IpaDeferredCheck<C: CurveAffine> {
+    /// The s vector (coefficient combination of generators).
+    /// Length = number of generators used by this IPA.
+    pub s: Vec<C::ScalarExt>,
+    /// The expected MSM result: <s, generators> should equal this point.
+    pub expected_commitment: C::CurveExt,
+    /// The starting generator index within the full ck.
+    /// Used to embed `s` into the combined accumulator's index space.
+    pub generator_start: usize,
+    /// The number of generators used (also = s.len()).
+    pub generator_len: usize,
+}
+
+/// Verify an IPA proof, returning a deferred check instead of doing the final MSM.
+///
+/// This is identical to `ipa_verify_single_with_generators` except that the final
+/// MSM check is replaced with returning the (s, expected_commitment) pair.
+///
+/// `generator_start` indicates where in the full ck this IPA's generators begin.
+/// Used by the accumulator to align s vectors across IPAs using different slices.
+pub fn ipa_verify_single_deferred<C: CurveAffine>(
+    generators: &[C],
+    generator_start: usize,
+    aux: &C,
+    commitment: C,
+    expected_v: C::ScalarExt,
+    b: &[C::ScalarExt],
+    proof: &IpaProof<C>,
+    transcript: &mut impl ROTrait<C::Base>,
+) -> Result<IpaDeferredCheck<C>, VerifyError>
+where
+    C::Base: FromUniformBytes<64>,
+{
+    debug_assert_eq!(b.len(), generators.len());
+    debug_assert!(b.len().is_power_of_two());
+    let k = proof.rounds.len();
+    let n = 1 << k;
+    assert_eq!(n, generators.len());
+
+    // Build c_prime = C + v·U, then absorb L_j, R_j each round and squeeze u_j.
+    let mut c_prime = (commitment.to_curve() + aux.to_curve() * expected_v).to_affine();
+
+    let mut challenges = Vec::with_capacity(k);
+    let mut challenges_inv = Vec::with_capacity(k);
+
+    for (l, r) in &proof.rounds {
+        transcript.absorb_point(l);
+        transcript.absorb_point(r);
+        let u: C::ScalarExt = transcript.squeeze(NUM_CHALLENGE_BITS);
+        let u_inv = u.invert().expect("nonzero challenge");
+        challenges.push(u);
+        challenges_inv.push(u_inv);
+
+        let u_sq = u.square();
+        let u_inv_sq = u_inv.square();
+        c_prime = (c_prime.to_curve() + l.to_curve() * u_sq + r.to_curve() * u_inv_sq).to_affine();
+    }
+
+    let s = compute_s(&challenges, &challenges_inv, n);
+    let b_final = compute_b_after_rounds(b, &challenges);
+    let a_final = proof.a_final;
+
+    // Handle the a_final = 0 case (polynomial is identically zero).
+    //
+    // Working verifier's check: c_prime == a_final · G_final + (a_final · b_final) · U
+    // When a_final = 0: c_prime == 0, so check c_prime is identity directly.
+    //
+    // For the deferred form we want: <s, generators> == expected_commitment.
+    // We pick expected_commitment = 0 (identity) and require s to be all-zeros,
+    // so the MSM trivially yields the identity and matches.
+    if bool::from(a_final.is_zero()) {
+        if !bool::from(c_prime.is_identity()) {
+            return Err(VerifyError::OpeningFailed {
+                error: "IPA with a_final = 0 but c_prime != identity".into(),
+            });
+        }
+
+        // The polynomial is zero. No further generator check needed.
+        // Push a no-op deferred check (zero s vector, identity expected commitment).
+        return Ok(IpaDeferredCheck {
+            s: vec![C::ScalarExt::ZERO; n],
+            expected_commitment: C::CurveExt::identity(),
+            generator_start,
+            generator_len: n,
+        });
+    }
+
+    // Normal case: a_final ≠ 0. Rearrange the final check:
+    //   <s, generators> == a_final⁻¹ · (c_prime - (a_final · b_final) · U)
+    let a_inv = a_final.invert().unwrap();
+    let expected_commitment: C::CurveExt =
+        (c_prime.to_curve() - aux.to_curve() * (a_final * b_final)) * a_inv;
+
+    Ok(IpaDeferredCheck {
+        s,
+        expected_commitment,
+        generator_start,
+        generator_len: n,
+    })
 }
 
 // =====================================================================
@@ -720,5 +833,60 @@ mod tests {
         }
 
         assert_eq!(s_doubling, s_naive, "doubling must match naive");
+    }
+
+    #[test]
+    fn deferred_verifier_matches_immediate() {
+        use halo2_proofs::halo2curves::bn256::{Fr, G1Affine};
+        let n = 16;
+        let ck = setup_ck(n);
+        let params = IpaParams::from_ck(&ck);
+
+        let mut rng = rand::rngs::OsRng;
+        let a: Vec<Fr> = (0..n)
+            .map(|_| Fr::from(rand::RngCore::next_u64(&mut rng)))
+            .collect();
+        let zeta = Fr::from(rand::RngCore::next_u64(&mut rng));
+        let b: Vec<Fr> = powers_of(zeta, n);
+
+        let commitment = best_multiexp(&a, &params.ck[..n]).to_affine();
+        let expected_v: Fr = a.iter().zip(b.iter()).map(|(x, y)| *x * y).sum();
+
+        let mut prover_t = fresh_transcript();
+        let proof = ipa_prove_single(&params, &a, &b, &mut prover_t);
+
+        // Run the deferred verifier.
+        let mut deferred_t = fresh_transcript();
+        let deferred = ipa_verify_single_deferred::<G1Affine>(
+            &params.ck[..n],
+            0,
+            &params.aux,
+            commitment,
+            expected_v,
+            &b,
+            &proof,
+            &mut deferred_t,
+        )
+        .expect("deferred verification should succeed");
+
+        // Manually do the final MSM check.
+        let g_final = best_multiexp(&deferred.s, &params.ck[..n]);
+        assert_eq!(
+            g_final.to_affine(),
+            deferred.expected_commitment.to_affine(),
+            "deferred check should hold on honest proof"
+        );
+
+        // Also verify it matches the immediate verifier (transcript equivalence).
+        let mut immediate_t = fresh_transcript();
+        let immediate_result = ipa_verify_single(
+            &params,
+            commitment,
+            expected_v,
+            &b,
+            &proof,
+            &mut immediate_t,
+        );
+        assert!(immediate_result.is_ok(), "immediate verifier should agree");
     }
 }

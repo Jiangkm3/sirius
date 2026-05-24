@@ -1,5 +1,3 @@
-// src/nifs/sangria/hyrax_decider/gate.rs (corrected)
-
 //! Plain-IPA-based gate identity prover/verifier for the secondary circuit.
 //!
 //! The secondary's witness `W.W[0]` is a flat vector of length `num_advice * n`,
@@ -30,32 +28,43 @@ use crate::{
     multilinear::{
         eq_evals_on_hypercube, evaluate_mle,
         mle::eq,
-        sumcheck::{SumcheckProof, sumcheck_prove, sumcheck_verify},
+        sumcheck::{sumcheck_prove, sumcheck_verify, SumcheckOutput, SumcheckProof},
     },
     nifs::sangria::{
-        CONSISTENCY_MARKERS_COUNT, VerifyError, accumulator::{RelaxedPlonkInstance, RelaxedPlonkTrace}, ipa::{
-            IpaParams, IpaProof, ipa_prove_single_with_generators, ipa_verify_single_with_generators
-        }, secondary_decider::{PermutationParams, eval_expr::CompiledGate}
+        accumulator::{RelaxedPlonkInstance, RelaxedPlonkTrace},
+        ipa::{
+            ipa_prove_single_with_generators, ipa_verify_single_deferred,
+            ipa_verify_single_with_generators, IpaParams, IpaProof,
+        },
+        secondary_decider::{
+            eval_expr::CompiledGate, msm_accumulator::MsmAccumulator, PermutationParams,
+        },
+        VerifyError, CONSISTENCY_MARKERS_COUNT,
     },
-    plonk::{PlonkStructure, permutation::PermutationData},
-    polynomial::{Expression, expression::QueryIndexContext},
+    plonk::{permutation::PermutationData, PlonkStructure},
+    polynomial::{expression::QueryIndexContext, Expression},
     poseidon::ROTrait,
     util::ScalarToBase,
 };
+
+// =====================================================================
+// Proof structure
+// =====================================================================
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SecondaryGateProof<C: CurveAffine> {
     /// Per-column Pedersen commits for advice columns (using offset generators).
     pub advice_column_commitments: Vec<C>,
-
     pub sumcheck_proof: SumcheckProof<C::ScalarExt>,
-
     pub witness_evals: Vec<C::ScalarExt>,
     pub e_eval: C::ScalarExt,
-
     pub witness_openings: Vec<IpaProof<C>>,
     pub e_opening: IpaProof<C>,
 }
+
+// =====================================================================
+// Parameters
+// =====================================================================
 
 pub struct GateInputs<'a, F> {
     pub witness_at_point: &'a [F],
@@ -80,31 +89,24 @@ pub struct GateIdentityParams<F: PrimeField> {
 
 /// Build `GateIdentityParams` from a `PlonkStructure`.
 ///
-/// The `gate_minus_e` closure walks the homogenized gate expression
-/// (the same one used by your folding code) and evaluates it at a
-/// multilinear point.
+/// Walks the homogenized gate expression, compiles it to bytecode, and
+/// wraps in a closure subtracting the E column.
 ///
-/// Assumption: all queries have rotation 0 (no rotations on the secondary).
-/// Lookups are not supported in this version — if your secondary has
-/// lookups, this needs extension.
+/// Assumption: all queries have rotation 0; no lookups.
 pub fn build_gate_identity_params<F: PrimeField + Send + Sync>(
     S: &PlonkStructure<F>,
     k: usize,
 ) -> GateIdentityParams<F> {
     let num_witness_cols = S.num_advice_columns;
     let ctx = QueryIndexContext::from(S);
-    let num_selectors = ctx.num_selectors;
-    let num_fixed = ctx.num_fixed;
 
-    let homogeneous = S.custom_gates_lookup_compressed.homogeneous();
-    let gate_expr = homogeneous;
+    let gate_expr = S.custom_gates_lookup_compressed.homogeneous();
     let gate_degree = per_variable_degree(&gate_expr);
 
-    // Pre-compile the gate expression to bytecode.
     let compiled = Arc::new(CompiledGate::compile(
         &gate_expr,
-        num_selectors,
-        num_fixed,
+        ctx.num_selectors,
+        ctx.num_fixed,
         num_witness_cols,
     ));
 
@@ -140,19 +142,14 @@ pub fn build_gate_identity_params<F: PrimeField + Send + Sync>(
 /// the consistency markers instance column remains.
 pub(crate) fn build_secondary_perm_params<F: PrimeField>(
     S: &PlonkStructure<F>,
-    perm_data: &crate::plonk::permutation::PermutationData,
+    perm_data: &PermutationData,
     k_table_size: usize,
 ) -> PermutationParams {
     let num_io = vec![CONSISTENCY_MARKERS_COUNT];
     let num_advice = S.num_advice_columns;
     let n_rows = 1 << k_table_size;
 
-    let sigma = flatten_permutation_to_sigma(
-        perm_data,
-        k_table_size,
-        &num_io,
-        num_advice,
-    );
+    let sigma = flatten_permutation_to_sigma(perm_data, k_table_size, &num_io, num_advice);
 
     let num_instances = CONSISTENCY_MARKERS_COUNT;
     let z_len_unpadded = num_instances + num_advice * n_rows;
@@ -167,14 +164,6 @@ pub(crate) fn build_secondary_perm_params<F: PrimeField>(
     }
 }
 
-/// Convert PermutationData's per-cell mapping into a flat σ for the
-/// permutation argument.
-///
-/// Returns a Vec<usize> of length Z_len_padded where Z_len_padded is the
-/// next power of 2 ≥ (sum of num_io + num_advice * n_rows).
-///
-/// For positions outside the actual z (padded zeros), σ is the identity
-/// (self-loop), so they don't impose constraints.
 fn flatten_permutation_to_sigma(
     perm_data: &PermutationData,
     k_table_size: usize,
@@ -183,10 +172,6 @@ fn flatten_permutation_to_sigma(
 ) -> Vec<usize> {
     let num_rows = 1 << k_table_size;
 
-    // Lengths of each "column slot" in the flat z vector, in the same order
-    // as the matrix construction:
-    //   instance_col_0 (num_io[0] slots), instance_col_1 (num_io[1] slots),
-    //   ..., advice_col_0 (num_rows slots), advice_col_1 (num_rows slots), ...
     let rows_len: Box<[usize]> = num_io
         .iter()
         .copied()
@@ -197,39 +182,25 @@ fn flatten_permutation_to_sigma(
         match column.column_type() {
             Any::Instance => column.index(),
             Any::Advice(_) => num_io.len() + column.index(),
-            Any::Fixed => unreachable!("'fixed column' can't be a part of permutation"),
+            Any::Fixed => unreachable!("'fixed column' can't be part of permutation"),
         }
     };
 
     let to_flat_index = |column: &Column<Any>, row: usize| -> usize {
-        rows_len
-            .iter()
-            .take(to_flat_column_offset(column))
-            .sum::<usize>()
-            + row
+        rows_len.iter().take(to_flat_column_offset(column)).sum::<usize>() + row
     };
 
     let z_len_unpadded: usize = rows_len.iter().sum();
     let z_len_padded = z_len_unpadded.next_power_of_two();
 
-    // Start with the identity permutation (every position maps to itself).
     let mut sigma: Vec<usize> = (0..z_len_padded).collect();
 
-    // Walk each cell in the permutation data and set σ.
-    //
-    // perm_data.columns is the same ordering as perm_data.mapping's outer index.
-    // mapping[col_idx][row] = (cycle_col_idx_into_columns, cycle_row)
-    //   meaning: the next cell in this cycle is at perm_data.columns[cycle_col_idx_into_columns]
-    //   at row cycle_row.
-    for (col_idx_in_columns, column) in perm_data.columns.iter().enumerate() {
-        // Skip fixed columns (they don't participate in permutation per construct_permutation_matrix).
+    for (col_idx, column) in perm_data.columns.iter().enumerate() {
         if matches!(column.column_type(), Any::Fixed) {
             continue;
         }
 
-        let column_mapping = &perm_data.mapping[col_idx_in_columns];
-
-        // For instance columns, only the first num_io[col_idx] rows are valid.
+        let column_mapping = &perm_data.mapping[col_idx];
         let effective_rows = match column.column_type() {
             Any::Instance => num_io.get(column.index()).copied().unwrap_or(0),
             Any::Advice(_) => num_rows,
@@ -237,22 +208,291 @@ fn flatten_permutation_to_sigma(
         };
 
         for row in 0..effective_rows {
-            let (next_col_idx_in_columns, next_row) = column_mapping[row];
-            let next_column = &perm_data.columns[next_col_idx_in_columns];
+            let (next_col_idx, next_row) = column_mapping[row];
+            let next_column = &perm_data.columns[next_col_idx];
 
-            // Skip if the cycle points to a fixed column (shouldn't happen, but defensive).
             if matches!(next_column.column_type(), Any::Fixed) {
                 continue;
             }
 
-            let from_flat = to_flat_index(column, row);
-            let to_flat = to_flat_index(next_column, next_row);
-
-            sigma[from_flat] = to_flat;
+            sigma[to_flat_index(column, row)] = to_flat_index(next_column, next_row);
         }
     }
 
     sigma
+}
+
+// =====================================================================
+// Shared building blocks
+// =====================================================================
+
+/// Squeeze k scalar challenges from the transcript, absorbing each back in.
+fn squeeze_challenge_vector<C: CurveAffine>(
+    transcript: &mut impl ROTrait<C::Base>,
+    k: usize,
+) -> Vec<C::ScalarExt>
+where
+    C::Base: FromUniformBytes<64> + PrimeFieldBits,
+    C::ScalarExt: PrimeField + PrimeFieldBits + FromUniformBytes<64>,
+{
+    (0..k)
+        .map(|_| {
+            let c: C::ScalarExt = transcript.squeeze(NUM_CHALLENGE_BITS);
+            transcript.absorb_field(C::scalar_to_base(&c).unwrap());
+            c
+        })
+        .collect()
+}
+
+/// Pad selectors (bool) to length n, converting to scalars.
+fn pad_selectors<F: PrimeField>(selectors: &[Vec<bool>], n: usize) -> Vec<Vec<F>> {
+    selectors
+        .iter()
+        .map(|sel| {
+            sel.iter()
+                .map(|&b| if b { F::ONE } else { F::ZERO })
+                .chain(std::iter::repeat(F::ZERO))
+                .take(n)
+                .collect()
+        })
+        .collect()
+}
+
+fn pad_to<F: Field + Copy>(slice: &[F], n: usize) -> Vec<F> {
+    let mut v = Vec::with_capacity(n);
+    v.extend_from_slice(slice);
+    v.resize(n, F::ZERO);
+    v
+}
+
+fn per_variable_degree<F: PrimeField>(expr: &Expression<F>) -> usize {
+    expr.evaluate(
+        &|_| 0,
+        &|_query| 1,
+        &|_| 1,
+        &|a| a,
+        &|a, b| a.max(b),
+        &|a, b| a + b,
+        &|a, _| a,
+    )
+}
+
+/// Split a flat witness vector into per-column slices of length n.
+///
+/// Assumes column-major layout: `witness_flat[col_idx * n + row]`.
+/// Missing entries are padded with zeros.
+fn split_witness_columns<F: PrimeField>(
+    witness_flat: &[F],
+    num_witness: usize,
+    n: usize,
+) -> Vec<Vec<F>> {
+    (0..num_witness)
+        .map(|col_idx| {
+            let start = col_idx * n;
+            let end = start + n;
+            if start < witness_flat.len() {
+                let raw_end = end.min(witness_flat.len());
+                let mut col = witness_flat[start..raw_end].to_vec();
+                col.resize(n, F::ZERO);
+                col
+            } else {
+                vec![F::ZERO; n]
+            }
+        })
+        .collect()
+}
+
+/// Commit each witness column under its disjoint generator slice
+/// ck[i*n .. (i+1)*n].
+fn commit_advice_columns<C: CurveAffine>(
+    witness_columns: &[Vec<C::ScalarExt>],
+    n: usize,
+    ipa_params: &IpaParams<C>,
+) -> Vec<C> {
+    witness_columns
+        .iter()
+        .enumerate()
+        .map(|(col_idx, col)| {
+            let gens = &ipa_params.ck[col_idx * n..(col_idx + 1) * n];
+            best_multiexp(col, gens).to_affine()
+        })
+        .collect()
+}
+
+/// Reconstruction check: sum of advice column commits should equal U.W_commitments[0].
+fn check_reconstruction<C: CurveAffine>(
+    advice_commits: &[C],
+    expected: &C,
+    num_witness: usize,
+) -> Result<(), VerifyError> {
+    if advice_commits.len() != num_witness {
+        return Err(VerifyError::OpeningFailed {
+            error: format!(
+                "wrong number of advice column commits: got {}, expected {}",
+                advice_commits.len(),
+                num_witness
+            ),
+        });
+    }
+
+    let reconstructed: C = advice_commits
+        .iter()
+        .fold(C::CurveExt::identity(), |acc, c| acc + c.to_curve())
+        .to_affine();
+
+    if reconstructed != *expected {
+        return Err(VerifyError::OpeningFailed {
+            error: "advice column commits don't reconstruct U.W_commitments[0]".into(),
+        });
+    }
+    Ok(())
+}
+
+/// Build the sumcheck `polys` vector in canonical order:
+///   [eq(*, r), witness columns..., E, selectors..., fixed columns...]
+fn build_sumcheck_polys<F: PrimeField>(
+    r: &[F],
+    witness_columns: &[Vec<F>],
+    e_col: &[F],
+    selectors_padded: &[Vec<F>],
+    fixed_padded: &[Vec<F>],
+) -> Vec<Vec<F>> {
+    let mut polys = Vec::with_capacity(1 + witness_columns.len() + 1 + selectors_padded.len() + fixed_padded.len());
+    polys.push(eq_evals_on_hypercube(r));
+    polys.extend(witness_columns.iter().cloned());
+    polys.push(e_col.to_vec());
+    polys.extend(selectors_padded.iter().cloned());
+    polys.extend(fixed_padded.iter().cloned());
+    polys
+}
+
+/// Build the closure passed to sumcheck that combines per-poly values
+/// into `eq · gate_minus_e(...)`.
+///
+/// Returned closure is `move`-captured by the sumcheck call.
+fn make_sumcheck_combine<F: PrimeField + Send + Sync>(
+    gate_fn: Arc<dyn Fn(&GateInputs<'_, F>) -> F + Send + Sync>,
+    challenges: Vec<F>,
+    u: F,
+    num_witness: usize,
+    num_selectors: usize,
+    num_fixed: usize,
+) -> impl Fn(&[F]) -> F + Send + Sync {
+    move |inputs: &[F]| -> F {
+        let eq_val = inputs[0];
+        let mut idx = 1;
+        let w = &inputs[idx..idx + num_witness];
+        idx += num_witness;
+        let e = inputs[idx];
+        idx += 1;
+        let s = &inputs[idx..idx + num_selectors];
+        idx += num_selectors;
+        let f = &inputs[idx..idx + num_fixed];
+
+        eq_val
+            * gate_fn(&GateInputs {
+                witness_at_point: w,
+                e_at_point: e,
+                challenges: &challenges,
+                u,
+                selectors_at_point: s,
+                fixed_at_point: f,
+            })
+    }
+}
+
+// =====================================================================
+// Verifier prelude (shared by immediate + deferred)
+// =====================================================================
+
+/// Output of the verifier prelude: data needed for the final IPA verifications.
+struct VerifierContext<F: PrimeField> {
+    /// Sumcheck result, including its challenges (= MLE evaluation point).
+    sumcheck_output: SumcheckOutput<F>,
+    /// b vector for the IPA openings: eq_evals at sumcheck's challenges.
+    b_eq: Vec<F>,
+}
+
+/// Run reconstruction check, transcript replay, sumcheck verification,
+/// and the sumcheck endpoint check.
+///
+/// Returns the sumcheck output and b_eq, both needed by the IPA verifier.
+fn verifier_prelude<C: CurveAffine>(
+    params: &GateIdentityParams<C::ScalarExt>,
+    U: &RelaxedPlonkInstance<C, CONSISTENCY_MARKERS_COUNT>,
+    selectors: &[Vec<bool>],
+    fixed_columns: &[Vec<C::ScalarExt>],
+    proof: &SecondaryGateProof<C>,
+    transcript: &mut impl ROTrait<C::Base>,
+) -> Result<VerifierContext<C::ScalarExt>, VerifyError>
+where
+    C::Base: FromUniformBytes<64> + PrimeFieldBits,
+    C::ScalarExt: PrimeField + PrimeFieldBits + FromUniformBytes<64>,
+{
+    let n = 1usize << params.k;
+    let num_witness = params.num_witness_cols;
+
+    // 1. Reconstruction check.
+    if U.W_commitments.len() != 1 {
+        return Err(VerifyError::OpeningFailed {
+            error: format!("expected 1 W_commitment, got {}", U.W_commitments.len()),
+        });
+    }
+    check_reconstruction(&proof.advice_column_commitments, &U.W_commitments[0], num_witness)?;
+
+    // 2. Transcript replay.
+    for c in &proof.advice_column_commitments {
+        transcript.absorb_point(c);
+    }
+    transcript.absorb_point(&U.E_commitment);
+
+    let r: Vec<C::ScalarExt> = squeeze_challenge_vector::<C>(transcript, params.k);
+
+    // 3. Sumcheck verification.
+    let sumcheck_degree = params.gate_degree + 1;
+    let sumcheck_output = sumcheck_verify::<C>(
+        &proof.sumcheck_proof,
+        C::ScalarExt::ZERO,
+        sumcheck_degree,
+        params.k,
+        transcript,
+    )?;
+
+    // 4. Sumcheck endpoint check.
+    let eq_at_point = eq(&sumcheck_output.challenges, &r);
+
+    let selectors_padded = pad_selectors::<C::ScalarExt>(selectors, n);
+    let selectors_at_point: Vec<C::ScalarExt> = selectors_padded
+        .iter()
+        .map(|sel| evaluate_mle(sel, &sumcheck_output.challenges))
+        .collect();
+    let fixed_at_point: Vec<C::ScalarExt> = fixed_columns
+        .iter()
+        .map(|f| evaluate_mle(&pad_to(f, n), &sumcheck_output.challenges))
+        .collect();
+
+    let gate_at_point = (params.gate_minus_e)(&GateInputs {
+        witness_at_point: &proof.witness_evals,
+        e_at_point: proof.e_eval,
+        challenges: &U.challenges,
+        u: U.u,
+        selectors_at_point: &selectors_at_point,
+        fixed_at_point: &fixed_at_point,
+    });
+    let expected_combined = eq_at_point * gate_at_point;
+
+    if expected_combined != sumcheck_output.final_eval {
+        return Err(VerifyError::OpeningFailed {
+            error: format!(
+                "gate identity mismatch at sumcheck endpoint: expected {:?}, got {:?}",
+                expected_combined, sumcheck_output.final_eval
+            ),
+        });
+    }
+
+    let b_eq = eq_evals_on_hypercube(&sumcheck_output.challenges);
+
+    Ok(VerifierContext { sumcheck_output, b_eq })
 }
 
 // =====================================================================
@@ -287,11 +527,11 @@ where
 
 fn prove_secondary_gate_identity_raw<C: CurveAffine>(
     params: &GateIdentityParams<C::ScalarExt>,
-    witness_flat: &[C::ScalarExt], // flat witness vector
-    e_col: &[C::ScalarExt],        // unpadded
+    witness_flat: &[C::ScalarExt],
+    e_col: &[C::ScalarExt],
     challenges: &[C::ScalarExt],
     u_relaxed: C::ScalarExt,
-    e_commitment: &C, // U.E_commitment (for absorbing into transcript)
+    e_commitment: &C,
     selectors: &[Vec<bool>],
     fixed_columns: &[Vec<C::ScalarExt>],
     ipa_params: &IpaParams<C>,
@@ -304,112 +544,39 @@ where
     let n = 1usize << params.k;
     let num_witness = params.num_witness_cols;
 
-    // 1. Split the witnesses into per-column slices.
-    //    Assumption: witnesses is laid out as [col_0_row_0, col_0_row_1, ...,
-    //                                       col_0_row_{n-1}, col_1_row_0, ...].
-    //    Each column has length n. If the actual length is < num_witness * n,
-    //    pad with zeros.
-    let witness_columns: Vec<Vec<C::ScalarExt>> = (0..num_witness)
-        .map(|col_idx| {
-            let start = col_idx * n;
-            let end = start + n;
-            if start < witness_flat.len() {
-                let raw_end = end.min(witness_flat.len());
-                let mut col = witness_flat[start..raw_end].to_vec();
-                col.resize(n, C::ScalarExt::ZERO);
-                col
-            } else {
-                vec![C::ScalarExt::ZERO; n]
-            }
-        })
-        .collect();
-
+    // ----------------------------------------------------------------
+    // Phase 1: Prepare witness, E, selectors, fixed (all padded to n).
+    // ----------------------------------------------------------------
+    let witness_columns = split_witness_columns::<C::ScalarExt>(witness_flat, num_witness, n);
     let e_col = pad_to(e_col, n);
-
-    // Convert selectors (Vec<bool>) to scalars and pad.
-    let selectors_padded: Vec<Vec<C::ScalarExt>> = selectors
-        .iter()
-        .map(|sel| {
-            sel.iter()
-                .map(|&b| {
-                    if b {
-                        C::ScalarExt::ONE
-                    } else {
-                        C::ScalarExt::ZERO
-                    }
-                })
-                .chain(std::iter::repeat(C::ScalarExt::ZERO))
-                .take(n)
-                .collect()
-        })
-        .collect();
+    let selectors_padded = pad_selectors::<C::ScalarExt>(selectors, n);
     let fixed_padded: Vec<Vec<C::ScalarExt>> = fixed_columns.iter().map(|f| pad_to(f, n)).collect();
 
-    // 2. Commit each witness column separately.
-    //    advice_column_commits[i] uses generators ipa_params.ck[i*n..(i+1)*n].
-    let advice_column_commitments: Vec<C> = witness_columns
-        .iter()
-        .enumerate()
-        .map(|(col_idx, col)| {
-            let gen_start = col_idx * n;
-            let gen_end = gen_start + n;
-            let gens = &ipa_params.ck[gen_start..gen_end];
-            best_multiexp(col, gens).to_affine()
-        })
-        .collect();
+    // ----------------------------------------------------------------
+    // Phase 2: Commit advice columns, absorb commitments.
+    // ----------------------------------------------------------------
+    let advice_column_commitments = commit_advice_columns(&witness_columns, n, ipa_params);
 
-    // Absorb per-column commitments into transcript.
     for c in &advice_column_commitments {
         transcript.absorb_point(c);
     }
-    // Also absorb E commitment (already in U, but the verifier will use U.E_commitment).
     transcript.absorb_point(e_commitment);
 
-    // 3. Derive sumcheck initial randomness r.
-    let r: Vec<C::ScalarExt> = (0..params.k)
-        .map(|_| {
-            let c: C::ScalarExt = transcript.squeeze(NUM_CHALLENGE_BITS);
-            transcript.absorb_field(C::scalar_to_base(&c).unwrap());
-            c
-        })
-        .collect();
+    // ----------------------------------------------------------------
+    // Phase 3: Derive sumcheck randomness r, run sumcheck.
+    // ----------------------------------------------------------------
+    let r: Vec<C::ScalarExt> = squeeze_challenge_vector::<C>(transcript, params.k);
 
-    // 4. Run sumcheck.
-    let num_selectors = selectors_padded.len();
-    let num_fixed = fixed_padded.len();
+    let mut polys = build_sumcheck_polys(&r, &witness_columns, &e_col, &selectors_padded, &fixed_padded);
 
-    let mut polys = Vec::with_capacity(1 + num_witness + 1 + num_selectors + num_fixed);
-    polys.push(eq_evals_on_hypercube(&r));
-    polys.extend(witness_columns.iter().cloned());
-    polys.push(e_col.clone());
-    polys.extend(selectors_padded.iter().cloned());
-    polys.extend(fixed_padded.iter().cloned());
-
-    let challenges_clone = challenges;
-    let u_val = u_relaxed;
-    let gate_fn = params.gate_minus_e.clone();
-
-    let combine = move |inputs: &[C::ScalarExt]| -> C::ScalarExt {
-        let eq_val = inputs[0];
-        let mut idx = 1;
-        let w = &inputs[idx..idx + num_witness];
-        idx += num_witness;
-        let e = inputs[idx];
-        idx += 1;
-        let s = &inputs[idx..idx + num_selectors];
-        idx += num_selectors;
-        let f = &inputs[idx..idx + num_fixed];
-
-        eq_val
-            * gate_fn(&GateInputs {
-                witness_at_point: w,
-                e_at_point: e,
-                challenges: &challenges_clone,
-                u: u_val,
-                selectors_at_point: s,
-                fixed_at_point: f,
-            })
-    };
+    let combine = make_sumcheck_combine(
+        params.gate_minus_e.clone(),
+        challenges.to_vec(),
+        u_relaxed,
+        num_witness,
+        selectors_padded.len(),
+        fixed_padded.len(),
+    );
 
     let sumcheck_degree = params.gate_degree + 1;
     let (sumcheck_proof, sumcheck_output) = sumcheck_prove::<C, _>(
@@ -421,28 +588,34 @@ where
         transcript,
     );
 
-    // 5. Extract evaluations.
-    let witness_evals: Vec<C::ScalarExt> = polys[1..1 + num_witness].iter().map(|p| p[0]).collect();
+    // ----------------------------------------------------------------
+    // Phase 4: Extract claimed evaluations.
+    // ----------------------------------------------------------------
+    let witness_evals: Vec<C::ScalarExt> =
+        polys[1..1 + num_witness].iter().map(|p| p[0]).collect();
     let e_eval = polys[1 + num_witness][0];
 
-    // 6. Open via IPA. Each witness column uses its own generator slice;
-    //    E uses generators [0, n).
+    // ----------------------------------------------------------------
+    // Phase 5: IPA openings.
+    // ----------------------------------------------------------------
     let b_eq = eq_evals_on_hypercube(&sumcheck_output.challenges);
 
     let witness_openings: Vec<IpaProof<C>> = witness_columns
         .iter()
         .enumerate()
         .map(|(col_idx, col)| {
-            let gen_start = col_idx * n;
-            let gen_end = gen_start + n;
-            let gens = &ipa_params.ck[gen_start..gen_end];
+            let gens = &ipa_params.ck[col_idx * n..(col_idx + 1) * n];
             ipa_prove_single_with_generators(gens, &ipa_params.aux, col, &b_eq, transcript)
         })
         .collect();
 
-    let e_gens = &ipa_params.ck[..n];
-    let e_opening =
-        ipa_prove_single_with_generators(e_gens, &ipa_params.aux, &e_col, &b_eq, transcript);
+    let e_opening = ipa_prove_single_with_generators(
+        &ipa_params.ck[..n],
+        &ipa_params.aux,
+        &e_col,
+        &b_eq,
+        transcript,
+    );
 
     SecondaryGateProof {
         advice_column_commitments,
@@ -455,7 +628,7 @@ where
 }
 
 // =====================================================================
-// Verifier
+// Verifier: immediate
 // =====================================================================
 
 #[instrument(name = "verify_secondary_gate_identity", skip_all)]
@@ -496,138 +669,29 @@ where
     C::ScalarExt: PrimeField + PrimeFieldBits + FromUniformBytes<64>,
 {
     let n = 1usize << params.k;
-    let num_witness = params.num_witness_cols;
+    let ctx = verifier_prelude::<C>(params, U, selectors, fixed_columns, proof, transcript)?;
 
-    // 1. Reconstruction check: per-column commits sum to U.W_commitments[0].
-    if U.W_commitments.len() != 1 {
-        return Err(VerifyError::OpeningFailed {
-            error: format!(
-                "expected 1 W_commitment in U, got {}",
-                U.W_commitments.len()
-            ),
-        });
-    }
-    if proof.advice_column_commitments.len() != num_witness {
-        return Err(VerifyError::OpeningFailed {
-            error: format!(
-                "wrong number of advice column commits: got {}, expected {}",
-                proof.advice_column_commitments.len(),
-                num_witness
-            ),
-        });
-    }
-
-    let reconstructed: C = proof
-        .advice_column_commitments
-        .iter()
-        .fold(C::CurveExt::identity(), |acc, c| acc + c.to_curve())
-        .to_affine();
-    if reconstructed != U.W_commitments[0] {
-        return Err(VerifyError::OpeningFailed {
-            error: "advice column commits don't reconstruct U.W_commitments[0]".into(),
-        });
-    }
-
-    // 2. Absorb commitments (mirror prover).
-    for c in &proof.advice_column_commitments {
-        transcript.absorb_point(c);
-    }
-    transcript.absorb_point(&U.E_commitment);
-
-    // 3. Derive sumcheck randomness r.
-    let r: Vec<C::ScalarExt> = (0..params.k)
-        .map(|_| {
-            let c: C::ScalarExt = transcript.squeeze(NUM_CHALLENGE_BITS);
-            transcript.absorb_field(C::scalar_to_base(&c).unwrap());
-            c
-        })
-        .collect();
-
-    // 4. Verify sumcheck.
-    let sumcheck_degree = params.gate_degree + 1;
-    let sumcheck_output = sumcheck_verify::<C>(
-        &proof.sumcheck_proof,
-        C::ScalarExt::ZERO,
-        sumcheck_degree,
-        params.k,
-        transcript,
-    )?;
-
-    // 5. Evaluate eq, selectors, fixed at sumcheck challenge point.
-    let eq_at_point = eq(&sumcheck_output.challenges, &r);
-
-    let selectors_at_point: Vec<C::ScalarExt> = selectors
-        .iter()
-        .map(|sel| {
-            let padded: Vec<C::ScalarExt> = sel
-                .iter()
-                .map(|&b| {
-                    if b {
-                        C::ScalarExt::ONE
-                    } else {
-                        C::ScalarExt::ZERO
-                    }
-                })
-                .chain(std::iter::repeat(C::ScalarExt::ZERO))
-                .take(n)
-                .collect();
-            evaluate_mle(&padded, &sumcheck_output.challenges)
-        })
-        .collect();
-    let fixed_at_point: Vec<C::ScalarExt> = fixed_columns
-        .iter()
-        .map(|f| {
-            let padded = pad_to(f, n);
-            evaluate_mle(&padded, &sumcheck_output.challenges)
-        })
-        .collect();
-
-    // 6. Check gate identity at sumcheck endpoint.
-    let gate_at_point = (params.gate_minus_e)(&GateInputs {
-        witness_at_point: &proof.witness_evals,
-        e_at_point: proof.e_eval,
-        challenges: &U.challenges,
-        u: U.u,
-        selectors_at_point: &selectors_at_point,
-        fixed_at_point: &fixed_at_point,
-    });
-    let expected_combined = eq_at_point * gate_at_point;
-
-    if expected_combined != sumcheck_output.final_eval {
-        return Err(VerifyError::OpeningFailed {
-            error: format!(
-                "gate identity mismatch at sumcheck endpoint: expected {:?}, got {:?}",
-                expected_combined, sumcheck_output.final_eval
-            ),
-        });
-    }
-
-    // 7. Verify per-column IPA openings.
-    let b_eq = eq_evals_on_hypercube(&sumcheck_output.challenges);
-
+    // Per-column IPA verifications.
     for (col_idx, opening) in proof.witness_openings.iter().enumerate() {
-        let gen_start = col_idx * n;
-        let gen_end = gen_start + n;
-        let gens = &ipa_params.ck[gen_start..gen_end];
+        let gens = &ipa_params.ck[col_idx * n..(col_idx + 1) * n];
         ipa_verify_single_with_generators(
             gens,
             &ipa_params.aux,
             proof.advice_column_commitments[col_idx],
             proof.witness_evals[col_idx],
-            &b_eq,
+            &ctx.b_eq,
             opening,
             transcript,
         )?;
     }
 
-    // E uses the first n generators.
-    let e_gens = &ipa_params.ck[..n];
+    // E opening uses the first n generators.
     ipa_verify_single_with_generators(
-        e_gens,
+        &ipa_params.ck[..n],
         &ipa_params.aux,
         U.E_commitment,
         proof.e_eval,
-        &b_eq,
+        &ctx.b_eq,
         &proof.e_opening,
         transcript,
     )?;
@@ -635,23 +699,85 @@ where
     Ok(())
 }
 
-fn pad_to<F: Field + Copy>(slice: &[F], n: usize) -> Vec<F> {
-    let mut v = Vec::with_capacity(n);
-    v.extend_from_slice(slice);
-    v.resize(n, F::ZERO);
-    v
+// =====================================================================
+// Verifier: deferred (for batched MSM via MsmAccumulator)
+// =====================================================================
+
+#[instrument(name = "verify_secondary_gate_identity_deferred", skip_all)]
+pub fn verify_secondary_gate_identity_deferred<C: CurveAffine>(
+    params: &GateIdentityParams<C::ScalarExt>,
+    U: &RelaxedPlonkInstance<C, CONSISTENCY_MARKERS_COUNT>,
+    S: &PlonkStructure<C::ScalarExt>,
+    ipa_params: &IpaParams<C>,
+    proof: &SecondaryGateProof<C>,
+    transcript: &mut impl ROTrait<C::Base>,
+    accumulator: &mut MsmAccumulator<C>,
+) -> Result<(), VerifyError>
+where
+    C::Base: FromUniformBytes<64> + PrimeFieldBits,
+    C::ScalarExt: PrimeField + PrimeFieldBits + FromUniformBytes<64>,
+{
+    verify_secondary_gate_identity_raw_deferred(
+        params,
+        U,
+        &S.selectors,
+        &S.fixed_columns,
+        ipa_params,
+        proof,
+        transcript,
+        accumulator,
+    )
 }
 
-fn per_variable_degree<F: PrimeField>(expr: &Expression<F>) -> usize {
-    expr.evaluate(
-        &|_| 0,           // constants: degree 0
-        &|_query| 1,      // ANY polynomial (advice/selector/fixed): degree 1
-        &|_| 1,           // challenges: degree 1
-        &|a| a,           // negation: no change
-        &|a, b| a.max(b), // sum: max
-        &|a, b| a + b,    // product: sum
-        &|a, _| a,        // scaled by constant: no change
-    )
+fn verify_secondary_gate_identity_raw_deferred<C: CurveAffine>(
+    params: &GateIdentityParams<C::ScalarExt>,
+    U: &RelaxedPlonkInstance<C, CONSISTENCY_MARKERS_COUNT>,
+    selectors: &[Vec<bool>],
+    fixed_columns: &[Vec<C::ScalarExt>],
+    ipa_params: &IpaParams<C>,
+    proof: &SecondaryGateProof<C>,
+    transcript: &mut impl ROTrait<C::Base>,
+    accumulator: &mut MsmAccumulator<C>,
+) -> Result<(), VerifyError>
+where
+    C::Base: FromUniformBytes<64> + PrimeFieldBits,
+    C::ScalarExt: PrimeField + PrimeFieldBits + FromUniformBytes<64>,
+{
+    let n = 1usize << params.k;
+    let ctx = verifier_prelude::<C>(params, U, selectors, fixed_columns, proof, transcript)?;
+
+    // Per-column deferred IPA openings.
+    for (col_idx, opening) in proof.witness_openings.iter().enumerate() {
+        let gen_start = col_idx * n;
+        let gens = &ipa_params.ck[gen_start..gen_start + n];
+
+        let deferred = ipa_verify_single_deferred(
+            gens,
+            gen_start,
+            &ipa_params.aux,
+            proof.advice_column_commitments[col_idx],
+            proof.witness_evals[col_idx],
+            &ctx.b_eq,
+            opening,
+            transcript,
+        )?;
+        accumulator.add(deferred, transcript)?;
+    }
+
+    // E opening uses generators at offset 0.
+    let e_deferred = ipa_verify_single_deferred(
+        &ipa_params.ck[..n],
+        0,
+        &ipa_params.aux,
+        U.E_commitment,
+        proof.e_eval,
+        &ctx.b_eq,
+        &proof.e_opening,
+        transcript,
+    )?;
+    accumulator.add(e_deferred, transcript)?;
+
+    Ok(())
 }
 
 #[cfg(test)]
