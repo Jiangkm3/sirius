@@ -37,6 +37,7 @@ use crate::{
 };
 
 pub mod accumulator;
+pub mod batched_ipa;
 pub mod decider;
 pub mod secondary_decider;
 pub mod ipa;

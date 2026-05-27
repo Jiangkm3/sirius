@@ -25,15 +25,12 @@ use crate::{
     multilinear::{
         eq_evals_on_hypercube, evaluate_mle,
         mle::eq,
-        sumcheck::{sumcheck_prove, sumcheck_verify, SumcheckOutput, SumcheckProof},
+        sumcheck::{SumcheckOutput, SumcheckProof, sumcheck_prove, sumcheck_verify},
     },
     nifs::sangria::{
-        ipa::{
-            ipa_prove_single_with_generators, ipa_verify_single_deferred,
-            ipa_verify_single_with_generators, IpaParams, IpaProof,
-        },
-        secondary_decider::msm_accumulator::MsmAccumulator,
-        VerifyError,
+        VerifyError, batched_ipa::{ChunkIpaSlot, ChunkIpaVerifyInput}, ipa::{
+            IpaParams, IpaProof, ipa_prove_single_with_generators, ipa_verify_single_deferred, ipa_verify_single_with_generators
+        }, secondary_decider::msm_accumulator::MsmAccumulator
     },
     poseidon::ROTrait,
     util::ScalarToBase,
@@ -286,15 +283,47 @@ where
 // Prover
 // =====================================================================
 
-#[instrument(name = "prove_secondary_permutation", skip_all)]
-pub fn prove_secondary_permutation<C: CurveAffine>(
+/// Data needed to feed the IPA proving step for one chunk's permutation slot.
+///
+/// For each slot, contains everything the IPA needs: the polynomial `f`,
+/// the evaluation basis `b`, the commitment `commit`, and the claimed value.
+#[derive(Clone, Debug)]
+pub struct PermIpaSlotData<C: CurveAffine> {
+    /// The "z" triple-batched slot: opens z at three points combined.
+    pub z_triple: ChunkIpaSlot<C>,
+    /// The "cross" slot: opens U.W_commitments[0] for cross-consistency.
+    pub cross: ChunkIpaSlot<C>,
+}
+
+/// Per-chunk permutation proof data, WITHOUT IPA openings.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(
+    bound(serialize = "C: Serialize, C::ScalarExt: Serialize"),
+    bound(deserialize = "C: Deserialize<'de>, C::ScalarExt: Deserialize<'de>")
+)]
+pub struct PermPartialProof<C: CurveAffine> {
+    pub z_witness_shifted_commit: C,
+    pub sumcheck_proof: SumcheckProof<C::ScalarExt>,
+    pub z_at_r: C::ScalarExt,
+    pub z_perm_at_r: C::ScalarExt,
+    pub witness_at_cross: C::ScalarExt,
+}
+
+/// Partial prover: runs sumcheck and computes everything needed for the
+/// IPA openings, but doesn't run the IPAs themselves.
+///
+/// Returns:
+///   - PermPartialProof: data the verifier sees (and absorbs into transcript).
+///   - PermIpaSlotData: IPA inputs (for the caller to run IPAs or batch them).
+#[instrument(name = "prove_secondary_permutation_partial", skip_all)]
+pub fn prove_secondary_permutation_partial<C: CurveAffine>(
     params: &PermutationParams,
     instances: &[C::ScalarExt],
     witness_flat: &[C::ScalarExt],
     U_W_commitment: &C,
     ipa_params: &IpaParams<C>,
     transcript: &mut impl ROTrait<C::Base>,
-) -> SecondaryPermutationProof<C>
+) -> (PermPartialProof<C>, PermIpaSlotData<C>)
 where
     C::Base: FromUniformBytes<64> + PrimeFieldBits,
     C::ScalarExt: PrimeField + PrimeFieldBits + Send + Sync + FromUniformBytes<64>,
@@ -310,13 +339,8 @@ where
     // ----------------------------------------------------------------
     // Phase 1: Build z, z_perm, witness_padded.
     // ----------------------------------------------------------------
-    let (z, z_perm, witness_padded) = build_z_and_witness::<C>(
-        params,
-        instances,
-        witness_flat,
-        z_len,
-        n_w,
-    );
+    let (z, z_perm, witness_padded) =
+        build_z_and_witness::<C>(params, instances, witness_flat, z_len, n_w);
 
     // ----------------------------------------------------------------
     // Phase 2: Commit z under shifted generators, absorb commitments.
@@ -331,25 +355,25 @@ where
     // ----------------------------------------------------------------
     // Phase 3: Sumcheck.
     // ----------------------------------------------------------------
-    let _rho: Vec<C::ScalarExt> = squeeze_challenge_vector::<C>(transcript, params.k_z);
+    let rho = squeeze_challenge_vector::<C>(transcript, params.k_z);
 
     let (sumcheck_proof, sumcheck_output, z_at_r, z_perm_at_r) =
-        run_permutation_sumcheck::<C>(z.clone(), z_perm.clone(), &_rho, params.k_z, transcript);
+        run_permutation_sumcheck::<C>(z.clone(), z_perm, &rho, params.k_z, transcript);
 
     // ----------------------------------------------------------------
-    // Phase 4: Derive α (for witness MLE evaluation), γ (for batching).
+    // Phase 4: Derive α, witness_at_cross, γ.
     // ----------------------------------------------------------------
     transcript.absorb_field(C::scalar_to_base(&z_at_r).unwrap());
     transcript.absorb_field(C::scalar_to_base(&z_perm_at_r).unwrap());
 
-    let alpha: Vec<C::ScalarExt> = squeeze_challenge_vector::<C>(transcript, params.k_w);
+    let alpha = squeeze_challenge_vector::<C>(transcript, params.k_w);
     let witness_at_cross = evaluate_mle(&witness_padded, &alpha);
     transcript.absorb_field(C::scalar_to_base(&witness_at_cross).unwrap());
 
-    let gamma: C::ScalarExt = squeeze_single::<C>(transcript);
+    let gamma = squeeze_single::<C>(transcript);
 
     // ----------------------------------------------------------------
-    // Phase 5: Build b_triple, do triple-batched IPA on z.
+    // Phase 5: Build b_triple for the z opening.
     // ----------------------------------------------------------------
     let sigma_inv = build_sigma_inv(&params.permutation);
     let b_eq = eq_evals_on_hypercube(&sumcheck_output.challenges);
@@ -358,33 +382,109 @@ where
     let b_shifted_cross = build_b_shifted_cross(&b_cross, z_len, num_instances);
     let b_triple = build_b_triple(&b_eq, &b_perm, &b_shifted_cross, gamma);
 
-    let z_gens = &ipa_params.ck[..z_len];
-    let z_triple_batched_opening =
-        ipa_prove_single_with_generators(z_gens, &ipa_params.aux, &z, &b_triple, transcript);
+    let gamma_sq = gamma * gamma;
+    let v_triple =
+        z_at_r + gamma * z_perm_at_r + gamma_sq * witness_at_cross;
 
     // ----------------------------------------------------------------
-    // Phase 6: Standalone IPA opening of U.W_commitments[0] at α.
+    // Phase 6: Build z_commit (the IPA commitment for z opening).
     // ----------------------------------------------------------------
-    let unshifted_gens = &ipa_params.ck[..n_w];
-    let cross_opening_W = ipa_prove_single_with_generators(
-        unshifted_gens,
-        &ipa_params.aux,
-        &witness_padded,
-        &b_cross,
-        transcript,
+    let z_commit = reconstruct_z_commit::<C>(
+        instances,
+        num_instances,
+        &z_witness_shifted_commit,
+        ipa_params,
     );
 
-    SecondaryPermutationProof {
+    // ----------------------------------------------------------------
+    // Phase 7: Assemble IPA slot data.
+    // ----------------------------------------------------------------
+    let z_triple_slot = ChunkIpaSlot {
+        f: z,
+        b: b_triple,
+        commit: z_commit,
+        value: v_triple,
+    };
+
+    let cross_slot = ChunkIpaSlot {
+        f: witness_padded,
+        b: b_cross,
+        commit: *U_W_commitment,
+        value: witness_at_cross,
+    };
+
+    let partial = PermPartialProof {
         z_witness_shifted_commit,
         sumcheck_proof,
         z_at_r,
         z_perm_at_r,
         witness_at_cross,
+    };
+
+    let ipa_data = PermIpaSlotData {
+        z_triple: z_triple_slot,
+        cross: cross_slot,
+    };
+
+    (partial, ipa_data)
+}
+
+/// Original full prover: runs partial + IPAs to produce the legacy
+/// SecondaryPermutationProof. Wraps prove_secondary_permutation_partial.
+#[instrument(name = "prove_secondary_permutation", skip_all)]
+pub fn prove_secondary_permutation<C: CurveAffine>(
+    params: &PermutationParams,
+    instances: &[C::ScalarExt],
+    witness_flat: &[C::ScalarExt],
+    U_W_commitment: &C,
+    ipa_params: &IpaParams<C>,
+    transcript: &mut impl ROTrait<C::Base>,
+) -> SecondaryPermutationProof<C>
+where
+    C::Base: FromUniformBytes<64> + PrimeFieldBits,
+    C::ScalarExt: PrimeField + PrimeFieldBits + Send + Sync + FromUniformBytes<64>,
+{
+    let z_len = 1usize << params.k_z;
+    let n_w = 1usize << params.k_w;
+
+    let (partial, ipa_data) = prove_secondary_permutation_partial(
+        params,
+        instances,
+        witness_flat,
+        U_W_commitment,
+        ipa_params,
+        transcript,
+    );
+
+    // Run the two IPA openings immediately.
+    let z_gens = &ipa_params.ck[..z_len];
+    let z_triple_batched_opening = ipa_prove_single_with_generators(
+        z_gens,
+        &ipa_params.aux,
+        &ipa_data.z_triple.f,
+        &ipa_data.z_triple.b,
+        transcript,
+    );
+
+    let unshifted_gens = &ipa_params.ck[..n_w];
+    let cross_opening_W = ipa_prove_single_with_generators(
+        unshifted_gens,
+        &ipa_params.aux,
+        &ipa_data.cross.f,
+        &ipa_data.cross.b,
+        transcript,
+    );
+
+    SecondaryPermutationProof {
+        z_witness_shifted_commit: partial.z_witness_shifted_commit,
+        sumcheck_proof: partial.sumcheck_proof,
+        z_at_r: partial.z_at_r,
+        z_perm_at_r: partial.z_perm_at_r,
+        witness_at_cross: partial.witness_at_cross,
         z_triple_batched_opening,
         cross_opening_W,
     }
 }
-
 /// Build z, z_perm, and the padded witness vectors from raw inputs.
 fn build_z_and_witness<C: CurveAffine>(
     params: &PermutationParams,
@@ -451,9 +551,101 @@ where
 }
 
 // =====================================================================
-// Verifier: immediate (does the final MSM in-line)
+// Verifier
 // =====================================================================
 
+/// Verifier inputs for one chunk's permutation IPA openings.
+#[derive(Clone, Debug)]
+pub struct PermIpaVerifyData<C: CurveAffine> {
+    pub z_triple: ChunkIpaVerifyInput<C>,
+    pub cross: ChunkIpaVerifyInput<C>,
+}
+
+/// Partial verifier: runs reconstructions and sumcheck verification,
+/// returns the IPA verify inputs. The IPA verifications are then run
+/// externally (either individually or batched across chunks).
+#[instrument(name = "verify_secondary_permutation_partial", skip_all)]
+pub fn verify_secondary_permutation_partial<C: CurveAffine>(
+    params: &PermutationParams,
+    instances: &[C::ScalarExt],
+    U_W_commitment: &C,
+    ipa_params: &IpaParams<C>,
+    partial: &PermPartialProof<C>,
+    transcript: &mut impl ROTrait<C::Base>,
+) -> Result<PermIpaVerifyData<C>, VerifyError>
+where
+    C::Base: FromUniformBytes<64> + PrimeFieldBits,
+    C::ScalarExt: PrimeField + PrimeFieldBits + FromUniformBytes<64>,
+{
+    let z_len = 1usize << params.k_z;
+    let num_instances = params.num_instances;
+
+    if params.permutation.len() != z_len {
+        return Err(VerifyError::OpeningFailed {
+            error: "permutation length mismatch".into(),
+        });
+    }
+
+    transcript.absorb_point(U_W_commitment);
+    transcript.absorb_point(&partial.z_witness_shifted_commit);
+
+    let rho = squeeze_challenge_vector::<C>(transcript, params.k_z);
+
+    let sumcheck_output = sumcheck_verify::<C>(
+        &partial.sumcheck_proof,
+        C::ScalarExt::ZERO,
+        2,
+        params.k_z,
+        transcript,
+    )?;
+
+    let eq_at_r = eq(&sumcheck_output.challenges, &rho);
+    let expected = eq_at_r * (partial.z_at_r - partial.z_perm_at_r);
+    if expected != sumcheck_output.final_eval {
+        return Err(VerifyError::OpeningFailed {
+            error: "permutation sumcheck endpoint mismatch".into(),
+        });
+    }
+
+    transcript.absorb_field(C::scalar_to_base(&partial.z_at_r).unwrap());
+    transcript.absorb_field(C::scalar_to_base(&partial.z_perm_at_r).unwrap());
+
+    let alpha = squeeze_challenge_vector::<C>(transcript, params.k_w);
+    transcript.absorb_field(C::scalar_to_base(&partial.witness_at_cross).unwrap());
+    let gamma = squeeze_single::<C>(transcript);
+
+    let z_commit = reconstruct_z_commit::<C>(
+        instances,
+        num_instances,
+        &partial.z_witness_shifted_commit,
+        ipa_params,
+    );
+
+    let sigma_inv = build_sigma_inv(&params.permutation);
+    let b_eq = eq_evals_on_hypercube(&sumcheck_output.challenges);
+    let b_perm = build_b_perm(&b_eq, &sigma_inv);
+    let b_cross = eq_evals_on_hypercube(&alpha);
+    let b_shifted_cross = build_b_shifted_cross(&b_cross, z_len, num_instances);
+    let b_triple = build_b_triple(&b_eq, &b_perm, &b_shifted_cross, gamma);
+
+    let gamma_sq = gamma * gamma;
+    let v_triple = partial.z_at_r + gamma * partial.z_perm_at_r + gamma_sq * partial.witness_at_cross;
+
+    Ok(PermIpaVerifyData {
+        z_triple: ChunkIpaVerifyInput {
+            b: b_triple,
+            commit: z_commit,
+            value: v_triple,
+        },
+        cross: ChunkIpaVerifyInput {
+            b: b_cross,
+            commit: *U_W_commitment,
+            value: partial.witness_at_cross,
+        },
+    })
+}
+
+/// Original verifier: runs partial verify + IPA verifications individually.
 #[instrument(name = "verify_secondary_permutation", skip_all)]
 pub fn verify_secondary_permutation<C: CurveAffine>(
     params: &PermutationParams,
@@ -470,28 +662,41 @@ where
     let z_len = 1usize << params.k_z;
     let n_w = 1usize << params.k_w;
 
-    let ctx = verifier_prelude::<C>(params, instances, U_W_commitment, ipa_params, proof, transcript)?;
+    let partial = PermPartialProof {
+        z_witness_shifted_commit: proof.z_witness_shifted_commit,
+        sumcheck_proof: proof.sumcheck_proof.clone(),
+        z_at_r: proof.z_at_r,
+        z_perm_at_r: proof.z_perm_at_r,
+        witness_at_cross: proof.witness_at_cross,
+    };
 
-    // Triple-batched IPA on z_commit.
+    let verify_data = verify_secondary_permutation_partial(
+        params,
+        instances,
+        U_W_commitment,
+        ipa_params,
+        &partial,
+        transcript,
+    )?;
+
     let z_gens = &ipa_params.ck[..z_len];
     ipa_verify_single_with_generators(
         z_gens,
         &ipa_params.aux,
-        ctx.z_commit,
-        ctx.v_triple,
-        &ctx.b_triple,
+        verify_data.z_triple.commit,
+        verify_data.z_triple.value,
+        &verify_data.z_triple.b,
         &proof.z_triple_batched_opening,
         transcript,
     )?;
 
-    // Standalone U_W opening.
     let unshifted_gens = &ipa_params.ck[..n_w];
     ipa_verify_single_with_generators(
         unshifted_gens,
         &ipa_params.aux,
-        *U_W_commitment,
-        proof.witness_at_cross,
-        &ctx.b_cross,
+        verify_data.cross.commit,
+        verify_data.cross.value,
+        &verify_data.cross.b,
         &proof.cross_opening_W,
         transcript,
     )?;
@@ -520,33 +725,48 @@ where
     let z_len = 1usize << params.k_z;
     let n_w = 1usize << params.k_w;
 
-    let ctx = verifier_prelude::<C>(params, instances, U_W_commitment, ipa_params, proof, transcript)?;
+    let partial = PermPartialProof {
+        z_witness_shifted_commit: proof.z_witness_shifted_commit,
+        sumcheck_proof: proof.sumcheck_proof.clone(),
+        z_at_r: proof.z_at_r,
+        z_perm_at_r: proof.z_perm_at_r,
+        witness_at_cross: proof.witness_at_cross,
+    };
+
+    let verify_data = verify_secondary_permutation_partial(
+        params,
+        instances,
+        U_W_commitment,
+        ipa_params,
+        &partial,
+        transcript,
+    )?;
 
     let z_gens = &ipa_params.ck[..z_len];
     let z_deferred = ipa_verify_single_deferred(
         z_gens,
         0,
         &ipa_params.aux,
-        ctx.z_commit,
-        ctx.v_triple,
-        &ctx.b_triple,
+        verify_data.z_triple.commit,
+        verify_data.z_triple.value,
+        &verify_data.z_triple.b,
         &proof.z_triple_batched_opening,
         transcript,
     )?;
-    accumulator.add(z_deferred)?;  // no longer passes transcript
+    accumulator.add(z_deferred)?;
 
     let unshifted_gens = &ipa_params.ck[..n_w];
     let cross_deferred = ipa_verify_single_deferred(
         unshifted_gens,
         0,
         &ipa_params.aux,
-        *U_W_commitment,
-        proof.witness_at_cross,
-        &ctx.b_cross,
+        verify_data.cross.commit,
+        verify_data.cross.value,
+        &verify_data.cross.b,
         &proof.cross_opening_W,
         transcript,
     )?;
-    accumulator.add(cross_deferred)?;  // no longer passes transcript
+    accumulator.add(cross_deferred)?;
 
     Ok(())
 }

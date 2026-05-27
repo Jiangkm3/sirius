@@ -28,21 +28,17 @@ use crate::{
     multilinear::{
         eq_evals_on_hypercube, evaluate_mle,
         mle::eq,
-        sumcheck::{sumcheck_prove, sumcheck_verify, SumcheckOutput, SumcheckProof},
+        sumcheck::{SumcheckOutput, SumcheckProof, sumcheck_prove, sumcheck_verify},
     },
     nifs::sangria::{
-        accumulator::{RelaxedPlonkInstance, RelaxedPlonkTrace},
-        ipa::{
-            ipa_prove_single_with_generators, ipa_verify_single_deferred,
-            ipa_verify_single_with_generators, IpaParams, IpaProof,
-        },
-        secondary_decider::{
-            eval_expr::CompiledGate, msm_accumulator::MsmAccumulator, PermutationParams,
-        },
-        VerifyError, CONSISTENCY_MARKERS_COUNT,
+        CONSISTENCY_MARKERS_COUNT, VerifyError, accumulator::{RelaxedPlonkInstance, RelaxedPlonkTrace}, batched_ipa::{ChunkIpaSlot, ChunkIpaVerifyInput}, ipa::{
+            IpaParams, IpaProof, ipa_prove_single_with_generators, ipa_verify_single_deferred, ipa_verify_single_with_generators
+        }, secondary_decider::{
+            PermutationParams, eval_expr::CompiledGate, msm_accumulator::MsmAccumulator
+        }
     },
-    plonk::{permutation::PermutationData, PlonkStructure},
-    polynomial::{expression::QueryIndexContext, Expression},
+    plonk::{PlonkStructure, permutation::PermutationData},
+    polynomial::{Expression, expression::QueryIndexContext},
     poseidon::ROTrait,
     util::ScalarToBase,
 };
@@ -499,6 +495,162 @@ where
 // Prover
 // =====================================================================
 
+/// Per-chunk gate identity proof data, WITHOUT IPA openings.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(
+    bound(serialize = "C: Serialize, C::ScalarExt: Serialize"),
+    bound(deserialize = "C: Deserialize<'de>, C::ScalarExt: Deserialize<'de>")
+)]
+pub struct GatePartialProof<C: CurveAffine> {
+    pub advice_column_commitments: Vec<C>,
+    pub sumcheck_proof: SumcheckProof<C::ScalarExt>,
+    pub witness_evals: Vec<C::ScalarExt>,
+    pub e_eval: C::ScalarExt,
+}
+
+/// IPA inputs for one chunk's gate identity, one per advice column + one for E.
+#[derive(Clone, Debug)]
+pub struct GateIpaSlotData<C: CurveAffine> {
+    /// IPA slot data per advice column, in column order.
+    pub columns: Vec<ChunkIpaSlot<C>>,
+    /// IPA slot data for the E column.
+    pub e: ChunkIpaSlot<C>,
+}
+
+/// Partial prover: runs everything except the IPA openings, returning
+/// IPA slot data for external use.
+#[instrument(name = "prove_secondary_gate_identity_partial", skip_all)]
+pub fn prove_secondary_gate_identity_partial<C: CurveAffine>(
+    params: &GateIdentityParams<C::ScalarExt>,
+    trace: &RelaxedPlonkTrace<C, CONSISTENCY_MARKERS_COUNT>,
+    S: &PlonkStructure<C::ScalarExt>,
+    ipa_params: &IpaParams<C>,
+    transcript: &mut impl ROTrait<C::Base>,
+) -> (GatePartialProof<C>, GateIpaSlotData<C>)
+where
+    C::Base: FromUniformBytes<64> + PrimeFieldBits,
+    C::ScalarExt: PrimeField + PrimeFieldBits + Send + Sync + FromUniformBytes<64>,
+{
+    prove_secondary_gate_identity_partial_raw(
+        params,
+        &trace.W.W[0],
+        &trace.W.E,
+        &trace.U.challenges,
+        trace.U.u,
+        &trace.U.E_commitment,
+        &S.selectors,
+        &S.fixed_columns,
+        ipa_params,
+        transcript,
+    )
+}
+
+fn prove_secondary_gate_identity_partial_raw<C: CurveAffine>(
+    params: &GateIdentityParams<C::ScalarExt>,
+    witness_flat: &[C::ScalarExt],
+    e_col: &[C::ScalarExt],
+    challenges: &[C::ScalarExt],
+    u_relaxed: C::ScalarExt,
+    e_commitment: &C,
+    selectors: &[Vec<bool>],
+    fixed_columns: &[Vec<C::ScalarExt>],
+    ipa_params: &IpaParams<C>,
+    transcript: &mut impl ROTrait<C::Base>,
+) -> (GatePartialProof<C>, GateIpaSlotData<C>)
+where
+    C::Base: FromUniformBytes<64> + PrimeFieldBits,
+    C::ScalarExt: PrimeField + PrimeFieldBits + Send + Sync + FromUniformBytes<64>,
+{
+    let n = 1usize << params.k;
+    let num_witness = params.num_witness_cols;
+
+    // ----------------------------------------------------------------
+    // Phase 1: Prepare witness, E, selectors, fixed (all padded to n).
+    // ----------------------------------------------------------------
+    let witness_columns = split_witness_columns::<C::ScalarExt>(witness_flat, num_witness, n);
+    let e_col = pad_to(e_col, n);
+    let selectors_padded = pad_selectors::<C::ScalarExt>(selectors, n);
+    let fixed_padded: Vec<Vec<C::ScalarExt>> = fixed_columns.iter().map(|f| pad_to(f, n)).collect();
+
+    // ----------------------------------------------------------------
+    // Phase 2: Commit advice columns, absorb commitments.
+    // ----------------------------------------------------------------
+    let advice_column_commitments = commit_advice_columns(&witness_columns, n, ipa_params);
+
+    for c in &advice_column_commitments {
+        transcript.absorb_point(c);
+    }
+    transcript.absorb_point(e_commitment);
+
+    // ----------------------------------------------------------------
+    // Phase 3: Sumcheck.
+    // ----------------------------------------------------------------
+    let r = squeeze_challenge_vector::<C>(transcript, params.k);
+
+    let mut polys = build_sumcheck_polys(&r, &witness_columns, &e_col, &selectors_padded, &fixed_padded);
+
+    let combine = make_sumcheck_combine(
+        params.gate_minus_e.clone(),
+        challenges.to_vec(),
+        u_relaxed,
+        num_witness,
+        selectors_padded.len(),
+        fixed_padded.len(),
+    );
+
+    let sumcheck_degree = params.gate_degree + 1;
+    let (sumcheck_proof, sumcheck_output) = sumcheck_prove::<C, _>(
+        &mut polys,
+        sumcheck_degree,
+        combine,
+        C::ScalarExt::ZERO,
+        params.k,
+        transcript,
+    );
+
+    // ----------------------------------------------------------------
+    // Phase 4: Extract claimed evaluations.
+    // ----------------------------------------------------------------
+    let witness_evals: Vec<C::ScalarExt> =
+        polys[1..1 + num_witness].iter().map(|p| p[0]).collect();
+    let e_eval = polys[1 + num_witness][0];
+
+    // ----------------------------------------------------------------
+    // Phase 5: Build IPA slot data.
+    // ----------------------------------------------------------------
+    let b_eq = eq_evals_on_hypercube(&sumcheck_output.challenges);
+
+    let columns: Vec<ChunkIpaSlot<C>> = witness_columns.into_iter().enumerate().map(|(col_idx, col)| {
+        ChunkIpaSlot {
+            f: col,
+            b: b_eq.clone(),
+            commit: advice_column_commitments[col_idx],
+            value: witness_evals[col_idx],
+        }
+    }).collect();
+
+    let e_slot = ChunkIpaSlot {
+        f: e_col,
+        b: b_eq,
+        commit: *e_commitment,
+        value: e_eval,
+    };
+
+    let partial = GatePartialProof {
+        advice_column_commitments,
+        sumcheck_proof,
+        witness_evals,
+        e_eval,
+    };
+
+    let ipa_data = GateIpaSlotData {
+        columns,
+        e: e_slot,
+    };
+
+    (partial, ipa_data)
+}
+
 #[instrument(name = "prove_secondary_gate_identity", skip_all)]
 pub fn prove_secondary_gate_identity<C: CurveAffine>(
     params: &GateIdentityParams<C::ScalarExt>,
@@ -542,86 +694,33 @@ where
     C::ScalarExt: PrimeField + PrimeFieldBits + Send + Sync + FromUniformBytes<64>,
 {
     let n = 1usize << params.k;
-    let num_witness = params.num_witness_cols;
 
-    // ----------------------------------------------------------------
-    // Phase 1: Prepare witness, E, selectors, fixed (all padded to n).
-    // ----------------------------------------------------------------
-    let witness_columns = split_witness_columns::<C::ScalarExt>(witness_flat, num_witness, n);
-    let e_col = pad_to(e_col, n);
-    let selectors_padded = pad_selectors::<C::ScalarExt>(selectors, n);
-    let fixed_padded: Vec<Vec<C::ScalarExt>> = fixed_columns.iter().map(|f| pad_to(f, n)).collect();
-
-    // ----------------------------------------------------------------
-    // Phase 2: Commit advice columns, absorb commitments.
-    // ----------------------------------------------------------------
-    let advice_column_commitments = commit_advice_columns(&witness_columns, n, ipa_params);
-
-    for c in &advice_column_commitments {
-        transcript.absorb_point(c);
-    }
-    transcript.absorb_point(e_commitment);
-
-    // ----------------------------------------------------------------
-    // Phase 3: Derive sumcheck randomness r, run sumcheck.
-    // ----------------------------------------------------------------
-    let r: Vec<C::ScalarExt> = squeeze_challenge_vector::<C>(transcript, params.k);
-
-    let mut polys = build_sumcheck_polys(&r, &witness_columns, &e_col, &selectors_padded, &fixed_padded);
-
-    let combine = make_sumcheck_combine(
-        params.gate_minus_e.clone(),
-        challenges.to_vec(),
-        u_relaxed,
-        num_witness,
-        selectors_padded.len(),
-        fixed_padded.len(),
+    let (partial, ipa_data) = prove_secondary_gate_identity_partial_raw(
+        params,
+        witness_flat, e_col, challenges, u_relaxed, e_commitment,
+        selectors, fixed_columns, ipa_params, transcript,
     );
 
-    let sumcheck_degree = params.gate_degree + 1;
-    let (sumcheck_proof, sumcheck_output) = sumcheck_prove::<C, _>(
-        &mut polys,
-        sumcheck_degree,
-        combine,
-        C::ScalarExt::ZERO,
-        params.k,
-        transcript,
-    );
+    // Run all advice column IPAs.
+    let witness_openings: Vec<IpaProof<C>> = ipa_data.columns.iter().enumerate().map(|(col_idx, slot)| {
+        let gens = &ipa_params.ck[col_idx * n..(col_idx + 1) * n];
+        ipa_prove_single_with_generators(gens, &ipa_params.aux, &slot.f, &slot.b, transcript)
+    }).collect();
 
-    // ----------------------------------------------------------------
-    // Phase 4: Extract claimed evaluations.
-    // ----------------------------------------------------------------
-    let witness_evals: Vec<C::ScalarExt> =
-        polys[1..1 + num_witness].iter().map(|p| p[0]).collect();
-    let e_eval = polys[1 + num_witness][0];
-
-    // ----------------------------------------------------------------
-    // Phase 5: IPA openings.
-    // ----------------------------------------------------------------
-    let b_eq = eq_evals_on_hypercube(&sumcheck_output.challenges);
-
-    let witness_openings: Vec<IpaProof<C>> = witness_columns
-        .iter()
-        .enumerate()
-        .map(|(col_idx, col)| {
-            let gens = &ipa_params.ck[col_idx * n..(col_idx + 1) * n];
-            ipa_prove_single_with_generators(gens, &ipa_params.aux, col, &b_eq, transcript)
-        })
-        .collect();
-
+    // Run E IPA.
     let e_opening = ipa_prove_single_with_generators(
         &ipa_params.ck[..n],
         &ipa_params.aux,
-        &e_col,
-        &b_eq,
+        &ipa_data.e.f,
+        &ipa_data.e.b,
         transcript,
     );
 
     SecondaryGateProof {
-        advice_column_commitments,
-        sumcheck_proof,
-        witness_evals,
-        e_eval,
+        advice_column_commitments: partial.advice_column_commitments,
+        sumcheck_proof: partial.sumcheck_proof,
+        witness_evals: partial.witness_evals,
+        e_eval: partial.e_eval,
         witness_openings,
         e_opening,
     }
@@ -630,6 +729,130 @@ where
 // =====================================================================
 // Verifier: immediate
 // =====================================================================
+
+/// Verifier IPA inputs for one chunk's gate identity.
+#[derive(Clone, Debug)]
+pub struct GateIpaVerifyData<C: CurveAffine> {
+    pub columns: Vec<ChunkIpaVerifyInput<C>>,
+    pub e: ChunkIpaVerifyInput<C>,
+}
+
+/// Partial verifier: runs reconstruction, transcript replay, sumcheck verify,
+/// and endpoint check. Returns IPA verify inputs for external use.
+#[instrument(name = "verify_secondary_gate_identity_partial", skip_all)]
+pub fn verify_secondary_gate_identity_partial<C: CurveAffine>(
+    params: &GateIdentityParams<C::ScalarExt>,
+    U: &RelaxedPlonkInstance<C, CONSISTENCY_MARKERS_COUNT>,
+    S: &PlonkStructure<C::ScalarExt>,
+    partial: &GatePartialProof<C>,
+    transcript: &mut impl ROTrait<C::Base>,
+) -> Result<GateIpaVerifyData<C>, VerifyError>
+where
+    C::Base: FromUniformBytes<64> + PrimeFieldBits,
+    C::ScalarExt: PrimeField + PrimeFieldBits + FromUniformBytes<64>,
+{
+    verify_secondary_gate_identity_partial_raw(
+        params,
+        U,
+        &S.selectors,
+        &S.fixed_columns,
+        partial,
+        transcript,
+    )
+}
+
+fn verify_secondary_gate_identity_partial_raw<C: CurveAffine>(
+    params: &GateIdentityParams<C::ScalarExt>,
+    U: &RelaxedPlonkInstance<C, CONSISTENCY_MARKERS_COUNT>,
+    selectors: &[Vec<bool>],
+    fixed_columns: &[Vec<C::ScalarExt>],
+    partial: &GatePartialProof<C>,
+    transcript: &mut impl ROTrait<C::Base>,
+) -> Result<GateIpaVerifyData<C>, VerifyError>
+where
+    C::Base: FromUniformBytes<64> + PrimeFieldBits,
+    C::ScalarExt: PrimeField + PrimeFieldBits + FromUniformBytes<64>,
+{
+    let n = 1usize << params.k;
+    let num_witness = params.num_witness_cols;
+
+    // Reconstruction check + structural validation.
+    if U.W_commitments.len() != 1 {
+        return Err(VerifyError::OpeningFailed {
+            error: format!("expected 1 W_commitment, got {}", U.W_commitments.len()),
+        });
+    }
+    check_reconstruction(&partial.advice_column_commitments, &U.W_commitments[0], num_witness)?;
+
+    // Transcript replay.
+    for c in &partial.advice_column_commitments {
+        transcript.absorb_point(c);
+    }
+    transcript.absorb_point(&U.E_commitment);
+
+    let r = squeeze_challenge_vector::<C>(transcript, params.k);
+
+    // Sumcheck verification.
+    let sumcheck_degree = params.gate_degree + 1;
+    let sumcheck_output = sumcheck_verify::<C>(
+        &partial.sumcheck_proof,
+        C::ScalarExt::ZERO,
+        sumcheck_degree,
+        params.k,
+        transcript,
+    )?;
+
+    // Sumcheck endpoint check.
+    let eq_at_point = eq(&sumcheck_output.challenges, &r);
+
+    let selectors_padded = pad_selectors::<C::ScalarExt>(selectors, n);
+    let selectors_at_point: Vec<C::ScalarExt> = selectors_padded
+        .iter()
+        .map(|sel| evaluate_mle(sel, &sumcheck_output.challenges))
+        .collect();
+    let fixed_at_point: Vec<C::ScalarExt> = fixed_columns
+        .iter()
+        .map(|f| evaluate_mle(&pad_to(f, n), &sumcheck_output.challenges))
+        .collect();
+
+    let gate_at_point = (params.gate_minus_e)(&GateInputs {
+        witness_at_point: &partial.witness_evals,
+        e_at_point: partial.e_eval,
+        challenges: &U.challenges,
+        u: U.u,
+        selectors_at_point: &selectors_at_point,
+        fixed_at_point: &fixed_at_point,
+    });
+    let expected_combined = eq_at_point * gate_at_point;
+
+    if expected_combined != sumcheck_output.final_eval {
+        return Err(VerifyError::OpeningFailed {
+            error: format!(
+                "gate identity mismatch at sumcheck endpoint: expected {:?}, got {:?}",
+                expected_combined, sumcheck_output.final_eval
+            ),
+        });
+    }
+
+    // Build IPA verify inputs.
+    let b_eq = eq_evals_on_hypercube(&sumcheck_output.challenges);
+
+    let columns: Vec<ChunkIpaVerifyInput<C>> = partial.witness_evals.iter().enumerate().map(|(col_idx, &value)| {
+        ChunkIpaVerifyInput {
+            b: b_eq.clone(),
+            commit: partial.advice_column_commitments[col_idx],
+            value,
+        }
+    }).collect();
+
+    let e = ChunkIpaVerifyInput {
+        b: b_eq,
+        commit: U.E_commitment,
+        value: partial.e_eval,
+    };
+
+    Ok(GateIpaVerifyData { columns, e })
+}
 
 #[instrument(name = "verify_secondary_gate_identity", skip_all)]
 pub fn verify_secondary_gate_identity<C: CurveAffine>(
@@ -669,29 +892,39 @@ where
     C::ScalarExt: PrimeField + PrimeFieldBits + FromUniformBytes<64>,
 {
     let n = 1usize << params.k;
-    let ctx = verifier_prelude::<C>(params, U, selectors, fixed_columns, proof, transcript)?;
 
-    // Per-column IPA verifications.
-    for (col_idx, opening) in proof.witness_openings.iter().enumerate() {
+    let partial = GatePartialProof {
+        advice_column_commitments: proof.advice_column_commitments.clone(),
+        sumcheck_proof: proof.sumcheck_proof.clone(),
+        witness_evals: proof.witness_evals.clone(),
+        e_eval: proof.e_eval,
+    };
+
+    let verify_data = verify_secondary_gate_identity_partial_raw(
+        params, U, selectors, fixed_columns, &partial, transcript,
+    )?;
+
+    // Verify per-column IPAs.
+    for (col_idx, (slot, opening)) in verify_data.columns.iter().zip(proof.witness_openings.iter()).enumerate() {
         let gens = &ipa_params.ck[col_idx * n..(col_idx + 1) * n];
         ipa_verify_single_with_generators(
             gens,
             &ipa_params.aux,
-            proof.advice_column_commitments[col_idx],
-            proof.witness_evals[col_idx],
-            &ctx.b_eq,
+            slot.commit,
+            slot.value,
+            &slot.b,
             opening,
             transcript,
         )?;
     }
 
-    // E opening uses the first n generators.
+     // Verify E IPA.
     ipa_verify_single_with_generators(
         &ipa_params.ck[..n],
         &ipa_params.aux,
-        U.E_commitment,
-        proof.e_eval,
-        &ctx.b_eq,
+        verify_data.e.commit,
+        verify_data.e.value,
+        &verify_data.e.b,
         &proof.e_opening,
         transcript,
     )?;
@@ -744,28 +977,48 @@ where
     C::ScalarExt: PrimeField + PrimeFieldBits + FromUniformBytes<64>,
 {
     let n = 1usize << params.k;
-    let ctx = verifier_prelude::<C>(params, U, selectors, fixed_columns, proof, transcript)?;
 
-    // Per-column deferred IPA openings.
-    for (col_idx, opening) in proof.witness_openings.iter().enumerate() {
+    let partial = GatePartialProof {
+        advice_column_commitments: proof.advice_column_commitments.clone(),
+        sumcheck_proof: proof.sumcheck_proof.clone(),
+        witness_evals: proof.witness_evals.clone(),
+        e_eval: proof.e_eval,
+    };
+
+    let verify_data = verify_secondary_gate_identity_partial_raw(
+        params, U, selectors, fixed_columns, &partial, transcript,
+    )?;
+
+    // Deferred per-column IPAs.
+    for (col_idx, (slot, opening)) in verify_data.columns.iter().zip(proof.witness_openings.iter()).enumerate() {
         let gen_start = col_idx * n;
         let gens = &ipa_params.ck[gen_start..gen_start + n];
 
         let deferred = ipa_verify_single_deferred(
-            gens, gen_start, &ipa_params.aux,
-            proof.advice_column_commitments[col_idx],
-            proof.witness_evals[col_idx],
-            &ctx.b_eq, opening, transcript,
+            gens,
+            gen_start,
+            &ipa_params.aux,
+            slot.commit,
+            slot.value,
+            &slot.b,
+            opening,
+            transcript,
         )?;
-        accumulator.add(deferred)?;  // no transcript
+        accumulator.add(deferred)?;
     }
 
+    // Deferred E IPA.
     let e_deferred = ipa_verify_single_deferred(
-        &ipa_params.ck[..n], 0, &ipa_params.aux,
-        U.E_commitment, proof.e_eval,
-        &ctx.b_eq, &proof.e_opening, transcript,
+        &ipa_params.ck[..n],
+        0,
+        &ipa_params.aux,
+        verify_data.e.commit,
+        verify_data.e.value,
+        &verify_data.e.b,
+        &proof.e_opening,
+        transcript,
     )?;
-    accumulator.add(e_deferred)?;  // no transcript
+    accumulator.add(e_deferred)?;
 
     Ok(())
 }
