@@ -64,18 +64,18 @@ impl Drop for SectionTimer<'_> {
 }
 
 // TODO #31 docs
-struct StepCircuitContext<const ARITY: usize, C, SC>
+pub(crate) struct StepCircuitContext<const ARITY: usize, C, SC>
 where
     C: CurveAffine,
 {
-    relaxed_trace: RelaxedPlonkTrace<C>,
-    z_0: [C::Scalar; ARITY],
-    z_i: [C::Scalar; ARITY],
+    pub(crate) relaxed_trace: RelaxedPlonkTrace<C>,
+    pub(crate) z_0: [C::Scalar; ARITY],
+    pub(crate) z_i: [C::Scalar; ARITY],
 
     /// Public input (instance) from each step
     ///
     /// For further checking of hash-accumulator correctness, we save each instance
-    pub_instances: Vec<Instances<C::Scalar>>,
+    pub(crate) pub_instances: Vec<Instances<C::Scalar>>,
 
     _p: PhantomData<SC>,
 }
@@ -176,16 +176,16 @@ where
     SC1: StepCircuit<A1, Cycle::C1Scalar>,
     SC2: StepCircuit<A2, Cycle::C2Scalar>,
 {
-    primary: StepCircuitContext<A1, Cycle::C1, SC1>,
-    secondary: StepCircuitContext<A2, Cycle::C2, SC2>,
-    step: usize,
-    secondary_nifs_pp: nifs::sangria::ProverParam<Cycle::C2>,
-    primary_nifs_pp: nifs::sangria::ProverParam<Cycle::C1>,
-    secondary_trace: [FoldablePlonkTrace<Cycle::C2, { CONSISTENCY_MARKERS_COUNT }>; 1],
+    pub(crate) primary: StepCircuitContext<A1, Cycle::C1, SC1>,
+    pub(crate) secondary: StepCircuitContext<A2, Cycle::C2, SC2>,
+    pub(crate) step: usize,
+    pub(crate) secondary_nifs_pp: nifs::sangria::ProverParam<Cycle::C2>,
+    pub(crate) primary_nifs_pp: nifs::sangria::ProverParam<Cycle::C1>,
+    pub(crate) secondary_trace: [FoldablePlonkTrace<Cycle::C2, { CONSISTENCY_MARKERS_COUNT }>; 1],
     debug_mode: bool,
 
     // decider preprocessing
-    primary_layout: QueryLayout,
+    pub(crate) primary_layout: QueryLayout,
 }
 
 // Folding
@@ -888,11 +888,11 @@ where
     }
 }
 
-fn get_consistency_marker_input<C: CurveAffine>(ins: &FoldablePlonkInstance<C>) -> C::ScalarExt {
+pub(crate) fn get_consistency_marker_input<C: CurveAffine>(ins: &FoldablePlonkInstance<C>) -> C::ScalarExt {
     GetConsistencyMarkers::<CONSISTENCY_MARKERS_COUNT, _>::get_consistency_markers(ins)[0]
 }
 
-fn get_consistency_marker_output<C: CurveAffine>(ins: &FoldablePlonkInstance<C>) -> C::Base {
+pub(crate) fn get_consistency_marker_output<C: CurveAffine>(ins: &FoldablePlonkInstance<C>) -> C::Base {
     C::scalar_to_base(
         &GetConsistencyMarkers::<CONSISTENCY_MARKERS_COUNT, _>::get_consistency_markers(ins)[1],
     )
