@@ -223,7 +223,7 @@ fn flatten_permutation_to_sigma(
 // =====================================================================
 
 /// Squeeze k scalar challenges from the transcript, absorbing each back in.
-fn squeeze_challenge_vector<C: CurveAffine>(
+pub(crate) fn squeeze_challenge_vector<C: CurveAffine>(
     transcript: &mut impl ROTrait<C::Base>,
     k: usize,
 ) -> Vec<C::ScalarExt>
@@ -241,7 +241,7 @@ where
 }
 
 /// Pad selectors (bool) to length n, converting to scalars.
-fn pad_selectors<F: PrimeField>(selectors: &[Vec<bool>], n: usize) -> Vec<Vec<F>> {
+pub(crate) fn pad_selectors<F: PrimeField>(selectors: &[Vec<bool>], n: usize) -> Vec<Vec<F>> {
     selectors
         .iter()
         .map(|sel| {
@@ -254,7 +254,7 @@ fn pad_selectors<F: PrimeField>(selectors: &[Vec<bool>], n: usize) -> Vec<Vec<F>
         .collect()
 }
 
-fn pad_to<F: Field + Copy>(slice: &[F], n: usize) -> Vec<F> {
+pub(crate) fn pad_to<F: Field + Copy>(slice: &[F], n: usize) -> Vec<F> {
     let mut v = Vec::with_capacity(n);
     v.extend_from_slice(slice);
     v.resize(n, F::ZERO);
@@ -277,7 +277,7 @@ fn per_variable_degree<F: PrimeField>(expr: &Expression<F>) -> usize {
 ///
 /// Assumes column-major layout: `witness_flat[col_idx * n + row]`.
 /// Missing entries are padded with zeros.
-fn split_witness_columns<F: PrimeField>(
+pub(crate) fn split_witness_columns<F: PrimeField>(
     witness_flat: &[F],
     num_witness: usize,
     n: usize,

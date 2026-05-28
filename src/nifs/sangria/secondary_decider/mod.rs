@@ -6,6 +6,7 @@
 //! Combined, these prove the full satisfiability of a relaxed Plonk trace
 //! on the secondary, without revealing the witness.
 
+pub mod batched_gate;
 pub mod eval_expr;
 pub mod gate;
 pub mod msm_accumulator;
