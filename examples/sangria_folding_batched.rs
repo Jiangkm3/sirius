@@ -38,7 +38,7 @@ const TABLE_SIZE: usize = 17;
 const COMMITMENT_KEY_SIZE: usize = 21;
 
 /// Number of chunks. Must be a power of 2 for the batched IPA primitive.
-const NUM_CHUNKS: usize = 4;
+const NUM_CHUNKS: usize = 2;
 
 const INDIVIDUAL_ARTIFACT_PREFIX: &str = "artifact_chunk_";
 const BATCHED_ARTIFACT_PATH: &str = "artifact_batched.data";
@@ -86,7 +86,14 @@ impl<const A: usize, F: PrimeField> StepCircuit<A, F> for MyStepCircuit<F> {
         });
 
         StandardPlonkConfig {
-            a, b, c, q_l, q_r, q_o, q_m, q_c,
+            a,
+            b,
+            c,
+            q_l,
+            q_r,
+            q_o,
+            q_m,
+            q_c,
         }
     }
 
@@ -250,15 +257,20 @@ fn main() {
     // ----------------------------------------------------------------
 
     // We track these as Option to handle the cache-hit path.
-    let mut ivcs: Vec<Option<SangriaIVC<ARITY, 1, Bn256Cycle, _, _>>> = Vec::with_capacity(NUM_CHUNKS);
-    let mut individual_artifacts: Vec<IvcProofArtifact<ARITY, 1, bn256::G1Affine, grumpkin::G1Affine>> =
+    let mut ivcs: Vec<Option<SangriaIVC<ARITY, 1, Bn256Cycle, _, _>>> =
         Vec::with_capacity(NUM_CHUNKS);
+    let mut individual_artifacts: Vec<
+        IvcProofArtifact<ARITY, 1, bn256::G1Affine, grumpkin::G1Affine>,
+    > = Vec::with_capacity(NUM_CHUNKS);
 
     for chunk_idx in 0..NUM_CHUNKS {
         let path = individual_artifact_path(chunk_idx);
 
         if path.exists() {
-            println!("--- Chunk {}: loading existing individual artifact ---", chunk_idx);
+            println!(
+                "--- Chunk {}: loading existing individual artifact ---",
+                chunk_idx
+            );
             let load_start = Instant::now();
             let mut file = File::open(&path).expect("failed to open individual artifact");
             let mut bytes = Vec::new();
@@ -277,12 +289,19 @@ fn main() {
 
             let folding_start = Instant::now();
             let mut ivc = SangriaIVC::<ARITY, 1, Bn256Cycle, _, _>::new(
-                &pp, &sc1_template, z0_primary, &sc2, z0_secondary, true,
+                &pp,
+                &sc1_template,
+                z0_primary,
+                &sc2,
+                z0_secondary,
+                true,
             )
             .unwrap();
 
             for (i, val) in inputs.into_iter().enumerate() {
-                let step_circuit = MyStepCircuit { private_inputs: val };
+                let step_circuit = MyStepCircuit {
+                    private_inputs: val,
+                };
                 ivc.fold_step(&pp, &step_circuit, &sc2).unwrap();
                 println!("  step {} → state {:?}", i + 1, ivc.primary_zi());
             }
@@ -290,8 +309,13 @@ fn main() {
 
             // Produce individual artifact.
             let deciding_start = Instant::now();
-            let artifact = ivc.produce_proof_artifact(&pp, &primary_decider_pp).unwrap();
-            println!("  individual deciding time: {} ms", deciding_start.elapsed().as_millis());
+            let artifact = ivc
+                .produce_proof_artifact(&pp, &primary_decider_pp)
+                .unwrap();
+            println!(
+                "  individual deciding time: {} ms",
+                deciding_start.elapsed().as_millis()
+            );
 
             // Sanity check.
             let sat_start = Instant::now();
@@ -348,12 +372,19 @@ fn main() {
                         let inputs = chunk_inputs(chunk_idx);
 
                         let mut ivc = SangriaIVC::<ARITY, 1, Bn256Cycle, _, _>::new(
-                            &pp, &sc1_template, z0_primary, &sc2, z0_secondary, true,
+                            &pp,
+                            &sc1_template,
+                            z0_primary,
+                            &sc2,
+                            z0_secondary,
+                            true,
                         )
                         .unwrap();
 
                         for val in inputs {
-                            let step_circuit = MyStepCircuit { private_inputs: val };
+                            let step_circuit = MyStepCircuit {
+                                private_inputs: val,
+                            };
                             ivc.fold_step(&pp, &step_circuit, &sc2).unwrap();
                         }
                         ivc
@@ -362,9 +393,13 @@ fn main() {
                 .collect();
 
             let deciding_start = Instant::now();
-            let artifact = produce_batched_proof_artifact(&pp, &primary_decider_pp, &ivcs_for_batched)
-                .expect("Failed to produce batched artifact");
-            println!("  batched deciding time: {} ms", deciding_start.elapsed().as_millis());
+            let artifact =
+                produce_batched_proof_artifact(&pp, &primary_decider_pp, &ivcs_for_batched)
+                    .expect("Failed to produce batched artifact");
+            println!(
+                "  batched deciding time: {} ms",
+                deciding_start.elapsed().as_millis()
+            );
 
             // Save batched artifact.
             println!("  writing batched artifact to {}", batched_path.display());
@@ -400,13 +435,12 @@ fn main() {
     );
 
     let batched_size = batched_artifact.get_total_size();
-    let chunks_size = batched_artifact.get_chunks_size();
-    let batched_ipas_size = batched_artifact.get_batched_ipas_size();
     println!(
-        "  Batched artifact: {:.2} KB total (chunks data: {:.2}, batched IPAs: {:.2})",
-        batched_size as f64 / 1024.0,
-        chunks_size as f64 / 1024.0,
-        batched_ipas_size as f64 / 1024.0,
+        "  Batched: total {:.2} KB (chunks {:.2}, gates {:.2}, perm IPAs {:.2})",
+        batched_artifact.get_total_size() as f64 / 1024.0,
+        batched_artifact.get_chunks_size() as f64 / 1024.0,
+        batched_artifact.get_batched_gates_size() as f64 / 1024.0,
+        batched_artifact.get_batched_perm_ipas_size() as f64 / 1024.0,
     );
 
     let savings = total_individual as i64 - batched_size as i64;
@@ -428,7 +462,10 @@ fn main() {
     // ----------------------------------------------------------------
     // Step 4: Verify individual artifacts (one at a time).
     // ----------------------------------------------------------------
-    println!("\n=== Independent verification of {} chunks ===", NUM_CHUNKS);
+    println!(
+        "\n=== Independent verification of {} chunks ===",
+        NUM_CHUNKS
+    );
 
     let independent_start = Instant::now();
     for (idx, artifact) in individual_artifacts.iter().enumerate() {
@@ -443,7 +480,10 @@ fn main() {
     // ----------------------------------------------------------------
     // Step 5: Verify individual artifacts batched together (verifier-side batching).
     // ----------------------------------------------------------------
-    println!("\n=== Verifier-batched (one MSM across {} chunks) ===", NUM_CHUNKS);
+    println!(
+        "\n=== Verifier-batched (one MSM across {} chunks) ===",
+        NUM_CHUNKS
+    );
 
     let verifier_batched_start = Instant::now();
     verify_ivc_externally_batched(&pp, &primary_decider_vp, &individual_artifacts)
@@ -454,7 +494,10 @@ fn main() {
     // ----------------------------------------------------------------
     // Step 6: Verify the prover-batched artifact.
     // ----------------------------------------------------------------
-    println!("\n=== Prover-batched verification ({} chunks in one artifact) ===", NUM_CHUNKS);
+    println!(
+        "\n=== Prover-batched verification ({} chunks in one artifact) ===",
+        NUM_CHUNKS
+    );
 
     let prover_batched_start = Instant::now();
     verify_batched_ivc_externally(&pp, &primary_decider_vp, &batched_artifact)
@@ -467,7 +510,10 @@ fn main() {
     // ----------------------------------------------------------------
     println!("\n=== Summary ===");
     println!("  Independent verification:     {} ms", independent_time);
-    println!("  Verifier-batched (Phase 2):   {} ms", verifier_batched_time);
+    println!(
+        "  Verifier-batched (Phase 2):   {} ms",
+        verifier_batched_time
+    );
     println!("  Prover-batched (Phase 3):     {} ms", prover_batched_time);
     println!();
     println!(

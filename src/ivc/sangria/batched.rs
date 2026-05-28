@@ -12,29 +12,37 @@
 use std::ops::Deref;
 
 use halo2_proofs::{
-    arithmetic::CurveAffine,
-    halo2curves::{ff::PrimeFieldBits, group::prime::PrimeCurveAffine},
+    arithmetic::{best_multiexp, CurveAffine},
+    halo2curves::{
+        ff::{PrimeField, PrimeFieldBits},
+        group::{prime::PrimeCurveAffine, Curve},
+    },
 };
 use serde::{Deserialize, Serialize};
-use tracing::{debug, info_span, instrument};
+use tracing::{debug, instrument};
 
 use crate::{
-    ff::{FromUniformBytes, WithSmallOrderMulGroup}, ivc::{Instances, SangriaIVC, StepCircuit, sangria::{PublicParams, consistency_markers_computation::ConsistencyMarkerComputation, incrementally_verifiable_computation::{IvcCurveCycle, get_consistency_marker_input, get_consistency_marker_output}}}, main_gate::MainGateConfig, nifs::{
-        self,
-        sangria::{
-            CONSISTENCY_MARKERS_COUNT, Error, GateDeciderProof, GateDeciderProverParam, GateDeciderVerifierParam, GetConsistencyMarkers, VanillaFS, accumulator::{FoldablePlonkInstance, RelaxedPlonkInstance, RelaxedPlonkTrace}, batched_ipa::{
-                BatchedIpaInputs, BatchedIpaProof, BatchedIpaVerifyInputs, ChunkIpaSlot, ChunkIpaVerifyInput, batched_ipa_prove, batched_ipa_verify
-            }, ipa::IpaParams, secondary_decider::{
-                build_gate_identity_params,
-                gate::{
-                    GateIpaSlotData, GatePartialProof, prove_secondary_gate_identity_partial, verify_secondary_gate_identity_partial
-                },
-                permutation::{
-                    PermIpaSlotData, PermPartialProof, prove_secondary_permutation_partial, verify_secondary_permutation_partial
-                },
+    ff::{FromUniformBytes, WithSmallOrderMulGroup},
+    ivc::{
+        Instances, SangriaIVC as IVC, StepCircuit, sangria::{
+            PublicParams, consistency_markers_computation::ConsistencyMarkerComputation, incrementally_verifiable_computation::{
+                Error, IvcCurveCycle, VerificationError, get_consistency_marker_input, get_consistency_marker_output
             }
-        },
-    }, poseidon::{ROPair, ROTrait},
+        }
+    },
+    main_gate::MainGateConfig,
+    nifs::sangria::{
+        CONSISTENCY_MARKERS_COUNT, GateDeciderProof, GateDeciderProverParam, GateDeciderVerifierParam, GetConsistencyMarkers, VanillaFS, accumulator::{FoldablePlonkInstance, RelaxedPlonkInstance, RelaxedPlonkTrace}, batched_ipa::{
+            BatchedIpaInputs, BatchedIpaProof, BatchedIpaVerifyInputs, ChunkIpaSlot, ChunkIpaVerifyInput, batched_ipa_prove, batched_ipa_verify
+        }, ipa::IpaParams, secondary_decider::{
+            GateIdentityParams, batched_gate::{
+                BatchedGateChunkInput, BatchedGateProof, prove_batched_gate_identity, verify_batched_gate_identity
+            }, build_gate_identity_params, gate::{GateIpaSlotData, build_secondary_perm_params}, permutation::{
+                PermIpaSlotData, PermPartialProof, prove_secondary_permutation_partial, verify_secondary_permutation_partial
+            }
+        }
+    },
+    poseidon::{ROPair, ROTrait},
 };
 
 // =====================================================================
@@ -58,9 +66,8 @@ where
     C1: CurveAffine + Serialize,
     C2: CurveAffine + Serialize,
 {
-    // Primary side (per-chunk, not batched).
-    pub primary_relaxed_instance:
-        nifs::sangria::accumulator::RelaxedPlonkInstance<C1, { CONSISTENCY_MARKERS_COUNT }>,
+    // Primary side (per-chunk).
+    pub primary_relaxed_instance: RelaxedPlonkInstance<C1, { CONSISTENCY_MARKERS_COUNT }>,
     pub primary_decider_proof: GateDeciderProof<C1>,
     pub primary_pub_instances: Vec<Instances<C1::Scalar>>,
     #[serde(with = "serde_arrays")]
@@ -69,8 +76,7 @@ where
     pub primary_z_i: [C1::Scalar; A1],
 
     // Secondary instance/markers.
-    pub secondary_relaxed_instance:
-        nifs::sangria::accumulator::RelaxedPlonkInstance<C2, { CONSISTENCY_MARKERS_COUNT }>,
+    pub secondary_relaxed_instance: RelaxedPlonkInstance<C2, { CONSISTENCY_MARKERS_COUNT }>,
     pub secondary_pub_instances: Vec<Instances<C2::Scalar>>,
     #[serde(with = "serde_arrays")]
     pub secondary_z_0: [C2::Scalar; A2],
@@ -79,29 +85,31 @@ where
     pub dangling_secondary_instance: FoldablePlonkInstance<C2, { CONSISTENCY_MARKERS_COUNT }>,
     pub num_steps: usize,
 
-    // Per-chunk partial proofs (sumcheck + commits + claimed evals).
-    pub secondary_acc_gate_partial: GatePartialProof<C2>,
+    // Permutation partials stay PER-CHUNK (gate moved out to batched).
     pub secondary_acc_perm_partial: PermPartialProof<C2>,
-    pub secondary_dangling_gate_partial: GatePartialProof<C2>,
     pub secondary_dangling_perm_partial: PermPartialProof<C2>,
 }
 
-/// The 22 batched IPAs covering all K chunks' secondary IPA openings.
+/// Batched gate proofs: one per side, each covering all K chunks.
 #[derive(Serialize, Deserialize)]
 #[serde(
     bound(serialize = "C: Serialize, C::ScalarExt: Serialize"),
     bound(deserialize = "C: Deserialize<'de>, C::ScalarExt: Deserialize<'de>")
 )]
-pub struct BatchedIpas<C: CurveAffine> {
-    // Accumulator side.
-    pub acc_gate_columns: Vec<BatchedIpaProof<C>>,
-    pub acc_gate_e: BatchedIpaProof<C>,
+pub struct BatchedGates<C: CurveAffine> {
+    pub acc_gate: BatchedGateProof<C>,
+    pub dangling_gate: BatchedGateProof<C>,
+}
+
+/// Permutation IPAs batched across chunks (unchanged from Phase 3b).
+#[derive(Serialize, Deserialize)]
+#[serde(
+    bound(serialize = "C: Serialize, C::ScalarExt: Serialize"),
+    bound(deserialize = "C: Deserialize<'de>, C::ScalarExt: Deserialize<'de>")
+)]
+pub struct BatchedPermIpas<C: CurveAffine> {
     pub acc_perm_z_triple: BatchedIpaProof<C>,
     pub acc_perm_cross: BatchedIpaProof<C>,
-
-    // Dangling side.
-    pub dangling_gate_columns: Vec<BatchedIpaProof<C>>,
-    pub dangling_gate_e: BatchedIpaProof<C>,
     pub dangling_perm_z_triple: BatchedIpaProof<C>,
     pub dangling_perm_cross: BatchedIpaProof<C>,
 }
@@ -127,7 +135,8 @@ where
     C2: CurveAffine + Serialize,
 {
     pub chunks: Vec<ChunkPublicData<A1, A2, C1, C2>>,
-    pub batched_ipas: BatchedIpas<C2>,
+    pub batched_gates: BatchedGates<C2>,
+    pub batched_perm_ipas: BatchedPermIpas<C2>,
 }
 
 impl<const A1: usize, const A2: usize, C1, C2> BatchedIvcProofArtifact<A1, A2, C1, C2>
@@ -142,17 +151,17 @@ where
     pub fn num_chunks(&self) -> usize {
         self.chunks.len()
     }
-
     pub fn get_total_size(&self) -> usize {
-        bincode::serialized_size(&self).unwrap() as usize
+        bincode::serialized_size(self).unwrap() as usize
     }
-
     pub fn get_chunks_size(&self) -> usize {
         bincode::serialized_size(&self.chunks).unwrap() as usize
     }
-
-    pub fn get_batched_ipas_size(&self) -> usize {
-        bincode::serialized_size(&self.batched_ipas).unwrap() as usize
+    pub fn get_batched_gates_size(&self) -> usize {
+        bincode::serialized_size(&self.batched_gates).unwrap() as usize
+    }
+    pub fn get_batched_perm_ipas_size(&self) -> usize {
+        bincode::serialized_size(&self.batched_perm_ipas).unwrap() as usize
     }
 }
 
@@ -210,7 +219,7 @@ pub fn produce_batched_proof_artifact<
 >(
     pp: &PublicParams<A1, A2, T, Cycle::C1, Cycle::C2, SC1, SC2, RP1, RP2>,
     primary_decider_pp: &GateDeciderProverParam<Cycle::C1>,
-    ivcs: &[SangriaIVC<A1, A2, Cycle, SC1, SC2>],
+    ivcs: &[IVC<A1, A2, Cycle, SC1, SC2>],
 ) -> Result<BatchedIvcProofArtifact<A1, A2, Cycle::C1, Cycle::C2>, Error>
 where
     Cycle: IvcCurveCycle,
@@ -220,46 +229,46 @@ where
     RP2: ROPair<<Cycle::C2 as PrimeCurveAffine>::Scalar, Config = MainGateConfig<T>>,
 {
     let k_chunks = ivcs.len();
-    assert!(
-        k_chunks.is_power_of_two(),
-        "K must be a power of 2 (got {}). Pad with trivial chunks if needed.",
-        k_chunks
-    );
-    assert!(k_chunks > 0, "Need at least one chunk");
+    assert!(k_chunks.is_power_of_two() && k_chunks > 0);
 
-    // ----------------------------------------------------------------
-    // Setup: shared parameters across all chunks.
-    // ----------------------------------------------------------------
     let secondary_ipa_params = IpaParams::from_ck(pp.secondary.arc_ck());
     let k_secondary = pp.secondary.k_table_size() as usize;
     let n_secondary = 1usize << k_secondary;
 
     let gate_params = build_gate_identity_params(pp.secondary.S(), k_secondary);
     let perm_data = &pp.secondary.S().permutation_data;
-    let perm_params = crate::nifs::sangria::secondary_decider::gate::build_secondary_perm_params(
-        pp.secondary.S(),
-        &perm_data,
-        k_secondary,
-    );
+    let perm_params = build_secondary_perm_params(pp.secondary.S(), perm_data, k_secondary);
 
     let z_len = 1usize << perm_params.k_z;
     let n_w = 1usize << perm_params.k_w;
 
     // ----------------------------------------------------------------
-    // Phase 1: Run partial provers for each chunk, gather data.
+    // Phase 1: Per-chunk work.
+    //   - Primary decider.
+    //   - Build gate chunk inputs (for batched gate) for both sides.
+    //   - Run permutation partial provers (per-chunk) for both sides,
+    //     gathering their IPA slot data for cross-chunk IPA batching.
     // ----------------------------------------------------------------
-    let _s = info_span!("phase_1_partial_proofs").entered();
-
-    let mut chunks: Vec<ChunkPublicData<A1, A2, Cycle::C1, Cycle::C2>> =
+    let mut chunks_public: Vec<ChunkPublicData<A1, A2, Cycle::C1, Cycle::C2>> =
         Vec::with_capacity(k_chunks);
-    let mut per_chunk_slots: Vec<PerChunkSlots<Cycle::C2>> = Vec::with_capacity(k_chunks);
 
-    for (chunk_idx, ivc) in ivcs.iter().enumerate() {
-        let _s = info_span!("chunk", chunk_idx).entered();
+    // Gate inputs for the batched gate (both sides).
+    let mut acc_gate_inputs: Vec<BatchedGateChunkInput<Cycle::C2>> = Vec::with_capacity(k_chunks);
+    let mut acc_gate_commits: Vec<Vec<Cycle::C2>> = Vec::with_capacity(k_chunks);
+    let mut dangling_gate_inputs: Vec<BatchedGateChunkInput<Cycle::C2>> =
+        Vec::with_capacity(k_chunks);
+    let mut dangling_gate_commits: Vec<Vec<Cycle::C2>> = Vec::with_capacity(k_chunks);
 
-        // ------- Primary decider (per-chunk) -------
+    // Permutation IPA slot data (per chunk), for cross-chunk batching.
+    let mut acc_perm_z_triple_slots: Vec<ChunkIpaSlot<Cycle::C2>> = Vec::with_capacity(k_chunks);
+    let mut acc_perm_cross_slots: Vec<ChunkIpaSlot<Cycle::C2>> = Vec::with_capacity(k_chunks);
+    let mut dangling_perm_z_triple_slots: Vec<ChunkIpaSlot<Cycle::C2>> =
+        Vec::with_capacity(k_chunks);
+    let mut dangling_perm_cross_slots: Vec<ChunkIpaSlot<Cycle::C2>> = Vec::with_capacity(k_chunks);
+
+    for ivc in ivcs {
+        // ---- Primary decider ----
         let primary_decider_proof = {
-            let _s = info_span!("primary_decider").entered();
             let mut transcript = RP2::OffCircuit::new(pp.secondary.params().ro_constant().clone());
             VanillaFS::<Cycle::C1, { CONSISTENCY_MARKERS_COUNT }>::prove_decider(
                 primary_decider_pp,
@@ -269,23 +278,31 @@ where
             )?
         };
 
-        // ------- Secondary accumulator: gate + perm partial -------
+        // ---- Build gate chunk inputs (accumulator side) ----
         let acc_relaxed = &ivc.secondary.relaxed_trace;
+        let (acc_input, acc_commits) = build_gate_chunk_input::<Cycle::C2>(
+            acc_relaxed,
+            &gate_params,
+            &secondary_ipa_params,
+            n_secondary,
+        );
+        acc_gate_inputs.push(acc_input);
+        acc_gate_commits.push(acc_commits);
 
-        let (acc_gate_partial, acc_gate_ipa) = {
-            let _s = info_span!("acc_gate_partial").entered();
-            let mut transcript = RP1::OffCircuit::new(pp.primary.params().ro_constant().clone());
-            prove_secondary_gate_identity_partial::<Cycle::C2>(
-                &gate_params,
-                acc_relaxed,
-                pp.secondary.S(),
-                &secondary_ipa_params,
-                &mut transcript,
-            )
-        };
+        // ---- Build gate chunk inputs (dangling side) ----
+        let dangling_as_relaxed =
+            RelaxedPlonkTrace::from_regular(ivc.secondary_trace[0].clone(), k_secondary);
+        let (dangling_input, dangling_commits) = build_gate_chunk_input::<Cycle::C2>(
+            &dangling_as_relaxed,
+            &gate_params,
+            &secondary_ipa_params,
+            n_secondary,
+        );
+        dangling_gate_inputs.push(dangling_input);
+        dangling_gate_commits.push(dangling_commits);
 
+        // ---- Permutation partial (accumulator) ----
         let (acc_perm_partial, acc_perm_ipa) = {
-            let _s = info_span!("acc_perm_partial").entered();
             let mut transcript = RP1::OffCircuit::new(pp.primary.params().ro_constant().clone());
             let instances: Vec<<Cycle::C2 as CurveAffine>::ScalarExt> =
                 acc_relaxed.U.consistency_markers.to_vec();
@@ -298,30 +315,16 @@ where
                 &mut transcript,
             )
         };
+        acc_perm_z_triple_slots.push(acc_perm_ipa.z_triple);
+        acc_perm_cross_slots.push(acc_perm_ipa.cross);
 
-        // ------- Secondary dangling: gate + perm partial -------
-        let dangling_as_relaxed =
-            RelaxedPlonkTrace::from_regular(ivc.secondary_trace[0].clone(), k_secondary);
-
-        let (dangling_gate_partial, dangling_gate_ipa) = {
-            let _s = info_span!("dangling_gate_partial").entered();
-            let mut transcript = RP1::OffCircuit::new(pp.primary.params().ro_constant().clone());
-            prove_secondary_gate_identity_partial::<Cycle::C2>(
-                &gate_params,
-                &dangling_as_relaxed,
-                pp.secondary.S(),
-                &secondary_ipa_params,
-                &mut transcript,
-            )
-        };
-
+        // ---- Permutation partial (dangling) ----
         let (dangling_perm_partial, dangling_perm_ipa) = {
-            let _s = info_span!("dangling_perm_partial").entered();
             let mut transcript = RP1::OffCircuit::new(pp.primary.params().ro_constant().clone());
-            let markers = GetConsistencyMarkers::<
-                { CONSISTENCY_MARKERS_COUNT },
-                _,
-            >::get_consistency_markers(&ivc.secondary_trace[0].u);
+            let markers =
+                GetConsistencyMarkers::<{ CONSISTENCY_MARKERS_COUNT }, _>::get_consistency_markers(
+                    &ivc.secondary_trace[0].u,
+                );
             let instances: Vec<<Cycle::C2 as CurveAffine>::ScalarExt> = markers.to_vec();
             prove_secondary_permutation_partial::<Cycle::C2>(
                 &perm_params,
@@ -332,14 +335,15 @@ where
                 &mut transcript,
             )
         };
+        dangling_perm_z_triple_slots.push(dangling_perm_ipa.z_triple);
+        dangling_perm_cross_slots.push(dangling_perm_ipa.cross);
 
-        chunks.push(ChunkPublicData {
+        chunks_public.push(ChunkPublicData {
             primary_relaxed_instance: ivc.primary.relaxed_trace.U.clone(),
             primary_decider_proof,
             primary_pub_instances: ivc.primary.pub_instances.clone(),
             primary_z_0: ivc.primary.z_0,
             primary_z_i: ivc.primary.z_i,
-
             secondary_relaxed_instance: ivc.secondary.relaxed_trace.U.clone(),
             secondary_pub_instances: ivc.secondary.pub_instances.clone(),
             secondary_z_0: ivc.secondary.z_0,
@@ -349,138 +353,133 @@ where
             )
             .expect("dangling instance is foldable"),
             num_steps: ivc.step,
-
-            secondary_acc_gate_partial: acc_gate_partial,
             secondary_acc_perm_partial: acc_perm_partial,
-            secondary_dangling_gate_partial: dangling_gate_partial,
             secondary_dangling_perm_partial: dangling_perm_partial,
-        });
-
-        per_chunk_slots.push(PerChunkSlots {
-            acc_gate: acc_gate_ipa,
-            acc_perm: acc_perm_ipa,
-            dangling_gate: dangling_gate_ipa,
-            dangling_perm: dangling_perm_ipa,
         });
     }
 
-    drop(_s);
-
     // ----------------------------------------------------------------
-    // Phase 2: Run batched IPAs for each slot.
+    // Phase 2: Batched gate proofs (one per side), each on ONE shared transcript.
     // ----------------------------------------------------------------
-    let _s = info_span!("phase_2_batched_ipas").entered();
-
-    let num_advice = gate_params.num_witness_cols;
-
-    // Helper closure to run one slot.
-    let run_slot = |slot_data: Vec<ChunkIpaSlot<Cycle::C2>>,
-                    generators: &[Cycle::C2],
-                    label: &[u8]|
-     -> BatchedIpaProof<Cycle::C2> {
-        let inputs = BatchedIpaInputs {
-            generators,
-            aux: &secondary_ipa_params.aux,
-            f_chunks: slot_data.iter().map(|s| s.f.clone()).collect(),
-            b_chunks: slot_data.iter().map(|s| s.b.clone()).collect(),
-            commits: slot_data.iter().map(|s| s.commit).collect(),
-            values: slot_data.iter().map(|s| s.value).collect(),
-        };
+    let acc_gate = {
         let mut transcript = fresh_slot_transcript::<Cycle::C2, RP1::OffCircuit>(
             pp.primary.params().ro_constant().clone(),
-            label,
+            b"batched_acc_gate",
         );
-        batched_ipa_prove(&inputs, &mut transcript)
+        prove_batched_gate_identity::<Cycle::C2>(
+            &gate_params,
+            &acc_gate_inputs,
+            &acc_gate_commits,
+            pp.secondary.S(),
+            &secondary_ipa_params,
+            &mut transcript,
+        )
     };
 
-    // ------- Accumulator side -------
-    let acc_gate_columns: Vec<BatchedIpaProof<Cycle::C2>> = (0..num_advice)
-        .map(|col_idx| {
-            let slot_data: Vec<_> = per_chunk_slots
-                .iter()
-                .map(|s| s.acc_gate.columns[col_idx].clone())
-                .collect();
-            let gens = &secondary_ipa_params.ck[col_idx * n_secondary..(col_idx + 1) * n_secondary];
-            let label = format!("acc_gate_col_{}", col_idx);
-            run_slot(slot_data, gens, label.as_bytes())
-        })
-        .collect();
-
-    let acc_gate_e = {
-        let slot_data: Vec<_> = per_chunk_slots.iter().map(|s| s.acc_gate.e.clone()).collect();
-        run_slot(slot_data, &secondary_ipa_params.ck[..n_secondary], b"acc_gate_e")
+    let dangling_gate = {
+        let mut transcript = fresh_slot_transcript::<Cycle::C2, RP1::OffCircuit>(
+            pp.primary.params().ro_constant().clone(),
+            b"batched_dangling_gate",
+        );
+        prove_batched_gate_identity::<Cycle::C2>(
+            &gate_params,
+            &dangling_gate_inputs,
+            &dangling_gate_commits,
+            pp.secondary.S(),
+            &secondary_ipa_params,
+            &mut transcript,
+        )
     };
 
-    let acc_perm_z_triple = {
-        let slot_data: Vec<_> = per_chunk_slots
-            .iter()
-            .map(|s| s.acc_perm.z_triple.clone())
-            .collect();
-        run_slot(slot_data, &secondary_ipa_params.ck[..z_len], b"acc_perm_z_triple")
+    // ----------------------------------------------------------------
+    // Phase 3: Batched permutation IPAs (one per slot), unchanged from 3b.
+    // ----------------------------------------------------------------
+    let run_perm_slot =
+        |slot_data: &[ChunkIpaSlot<Cycle::C2>], gens: &[Cycle::C2], label: &[u8]| {
+            let inputs = BatchedIpaInputs {
+                generators: gens,
+                aux: &secondary_ipa_params.aux,
+                f_chunks: slot_data.iter().map(|s| s.f.clone()).collect(),
+                b_chunks: slot_data.iter().map(|s| s.b.clone()).collect(),
+                commits: slot_data.iter().map(|s| s.commit).collect(),
+                values: slot_data.iter().map(|s| s.value).collect(),
+            };
+            let mut transcript = fresh_slot_transcript::<Cycle::C2, RP1::OffCircuit>(
+                pp.primary.params().ro_constant().clone(),
+                label,
+            );
+            batched_ipa_prove(&inputs, &mut transcript)
+        };
+
+    let batched_perm_ipas = BatchedPermIpas {
+        acc_perm_z_triple: run_perm_slot(
+            &acc_perm_z_triple_slots,
+            &secondary_ipa_params.ck[..z_len],
+            b"acc_perm_z_triple",
+        ),
+        acc_perm_cross: run_perm_slot(
+            &acc_perm_cross_slots,
+            &secondary_ipa_params.ck[..n_w],
+            b"acc_perm_cross",
+        ),
+        dangling_perm_z_triple: run_perm_slot(
+            &dangling_perm_z_triple_slots,
+            &secondary_ipa_params.ck[..z_len],
+            b"dangling_perm_z_triple",
+        ),
+        dangling_perm_cross: run_perm_slot(
+            &dangling_perm_cross_slots,
+            &secondary_ipa_params.ck[..n_w],
+            b"dangling_perm_cross",
+        ),
     };
-
-    let acc_perm_cross = {
-        let slot_data: Vec<_> = per_chunk_slots
-            .iter()
-            .map(|s| s.acc_perm.cross.clone())
-            .collect();
-        run_slot(slot_data, &secondary_ipa_params.ck[..n_w], b"acc_perm_cross")
-    };
-
-    // ------- Dangling side -------
-    let dangling_gate_columns: Vec<BatchedIpaProof<Cycle::C2>> = (0..num_advice)
-        .map(|col_idx| {
-            let slot_data: Vec<_> = per_chunk_slots
-                .iter()
-                .map(|s| s.dangling_gate.columns[col_idx].clone())
-                .collect();
-            let gens = &secondary_ipa_params.ck[col_idx * n_secondary..(col_idx + 1) * n_secondary];
-            let label = format!("dangling_gate_col_{}", col_idx);
-            run_slot(slot_data, gens, label.as_bytes())
-        })
-        .collect();
-
-    let dangling_gate_e = {
-        let slot_data: Vec<_> = per_chunk_slots
-            .iter()
-            .map(|s| s.dangling_gate.e.clone())
-            .collect();
-        run_slot(slot_data, &secondary_ipa_params.ck[..n_secondary], b"dangling_gate_e")
-    };
-
-    let dangling_perm_z_triple = {
-        let slot_data: Vec<_> = per_chunk_slots
-            .iter()
-            .map(|s| s.dangling_perm.z_triple.clone())
-            .collect();
-        run_slot(slot_data, &secondary_ipa_params.ck[..z_len], b"dangling_perm_z_triple")
-    };
-
-    let dangling_perm_cross = {
-        let slot_data: Vec<_> = per_chunk_slots
-            .iter()
-            .map(|s| s.dangling_perm.cross.clone())
-            .collect();
-        run_slot(slot_data, &secondary_ipa_params.ck[..n_w], b"dangling_perm_cross")
-    };
-
-    drop(_s);
 
     Ok(BatchedIvcProofArtifact {
-        chunks,
-        batched_ipas: BatchedIpas {
-            acc_gate_columns,
-            acc_gate_e,
-            acc_perm_z_triple,
-            acc_perm_cross,
-            dangling_gate_columns,
-            dangling_gate_e,
-            dangling_perm_z_triple,
-            dangling_perm_cross,
+        chunks: chunks_public,
+        batched_gates: BatchedGates {
+            acc_gate,
+            dangling_gate,
         },
+        batched_perm_ipas,
     })
 }
 
+/// Build a BatchedGateChunkInput + advice commitments from a relaxed trace.
+fn build_gate_chunk_input<C: CurveAffine>(
+    trace: &RelaxedPlonkTrace<C, CONSISTENCY_MARKERS_COUNT>,
+    gate_params: &GateIdentityParams<C::ScalarExt>,
+    ipa_params: &IpaParams<C>,
+    n: usize,
+) -> (BatchedGateChunkInput<C>, Vec<C>)
+where
+    C::ScalarExt: PrimeField,
+{
+    let num_witness = gate_params.num_witness_cols;
+    let witness_flat = trace.W.W[0].clone();
+    let e_col = trace.W.E.clone();
+
+    let witness_columns = crate::nifs::sangria::secondary_decider::gate::split_witness_columns::<
+        C::ScalarExt,
+    >(&witness_flat, num_witness, n);
+    let advice_commits: Vec<C> = witness_columns
+        .iter()
+        .enumerate()
+        .map(|(col_idx, col)| {
+            let gens = &ipa_params.ck[col_idx * n..(col_idx + 1) * n];
+            best_multiexp(col, gens).to_affine()
+        })
+        .collect();
+
+    let input = BatchedGateChunkInput {
+        witness_flat,
+        e_col: e_col.to_vec(),
+        challenges: trace.U.challenges.clone(),
+        u: trace.U.u,
+        e_commitment: trace.U.E_commitment,
+    };
+
+    (input, advice_commits)
+}
 // =====================================================================
 // Verifier orchestrator
 // =====================================================================
@@ -501,8 +500,9 @@ pub fn verify_batched_ivc_externally<
     pp: &PublicParams<A1, A2, T, C1, C2, SC1, SC2, RP1, RP2>,
     decider_vp: &GateDeciderVerifierParam<C1>,
     artifact: &BatchedIvcProofArtifact<A1, A2, C1, C2>,
-) -> Result<(), crate::ivc::sangria::incrementally_verifiable_computation::Error>
+) -> Result<(), Error>
 where
+    /* same bounds as verify_ivc_externally_batched */
     C1: CurveAffine<Base = <C2 as PrimeCurveAffine>::Scalar> + Serialize,
     C2: CurveAffine<Base = <C1 as PrimeCurveAffine>::Scalar> + Serialize,
     C1::ScalarExt: Serialize + WithSmallOrderMulGroup<3>,
@@ -516,56 +516,42 @@ where
     [C1::ScalarExt; A1]: Serialize,
     [C2::ScalarExt; A2]: Serialize,
 {
-    use crate::ivc::sangria::incrementally_verifiable_computation::{Error, VerificationError};
-
     let k_chunks = artifact.chunks.len();
-    if !k_chunks.is_power_of_two() {
+    if !k_chunks.is_power_of_two() || k_chunks == 0 {
         return Err(Error::VerifyFailed(vec![]));
     }
 
     let mut errors = vec![];
 
-    // ----------------------------------------------------------------
-    // Setup shared params (mirror prover).
-    // ----------------------------------------------------------------
     let secondary_ipa_params = IpaParams::from_ck(pp.secondary.arc_ck());
     let k_secondary = pp.secondary.k_table_size() as usize;
-    let n_secondary = 1usize << k_secondary;
-
     let gate_params = build_gate_identity_params(pp.secondary.S(), k_secondary);
     let perm_data = &pp.secondary.S().permutation_data;
-    let perm_params = crate::nifs::sangria::secondary_decider::gate::build_secondary_perm_params(
-        pp.secondary.S(),
-        &perm_data,
-        k_secondary,
-    );
+    let perm_params = build_secondary_perm_params(pp.secondary.S(), perm_data, k_secondary);
 
     let z_len = 1usize << perm_params.k_z;
     let n_w = 1usize << perm_params.k_w;
-    let num_advice = gate_params.num_witness_cols;
 
     // ----------------------------------------------------------------
-    // Phase 1: Per-chunk verification (primary decider + sumcheck verify +
-    // consistency markers). Collect IPA verify inputs.
+    // Phase 1: Per-chunk verification.
+    //   - Primary decider.
+    //   - Permutation partial verify (per chunk), collecting IPA verify inputs.
+    //   - Consistency markers.
+    //   - Collect per-chunk relaxed instances for the batched gate verify.
     // ----------------------------------------------------------------
-    let _s = info_span!("phase_1_per_chunk_verify").entered();
+    let mut acc_instances: Vec<RelaxedPlonkInstance<C2, { CONSISTENCY_MARKERS_COUNT }>> =
+        Vec::with_capacity(k_chunks);
+    let mut dangling_instances: Vec<RelaxedPlonkInstance<C2, { CONSISTENCY_MARKERS_COUNT }>> =
+        Vec::with_capacity(k_chunks);
 
-    let mut acc_gate_column_inputs: Vec<Vec<ChunkIpaVerifyInput<C2>>> =
-        vec![Vec::with_capacity(k_chunks); num_advice];
-    let mut acc_gate_e_inputs: Vec<ChunkIpaVerifyInput<C2>> = Vec::with_capacity(k_chunks);
     let mut acc_perm_z_triple_inputs: Vec<ChunkIpaVerifyInput<C2>> = Vec::with_capacity(k_chunks);
     let mut acc_perm_cross_inputs: Vec<ChunkIpaVerifyInput<C2>> = Vec::with_capacity(k_chunks);
-    let mut dangling_gate_column_inputs: Vec<Vec<ChunkIpaVerifyInput<C2>>> =
-        vec![Vec::with_capacity(k_chunks); num_advice];
-    let mut dangling_gate_e_inputs: Vec<ChunkIpaVerifyInput<C2>> = Vec::with_capacity(k_chunks);
     let mut dangling_perm_z_triple_inputs: Vec<ChunkIpaVerifyInput<C2>> =
         Vec::with_capacity(k_chunks);
     let mut dangling_perm_cross_inputs: Vec<ChunkIpaVerifyInput<C2>> = Vec::with_capacity(k_chunks);
 
-    for (chunk_idx, chunk) in artifact.chunks.iter().enumerate() {
-        let _s = info_span!("chunk", chunk_idx).entered();
-
-        // ------- Primary decider -------
+    for chunk in &artifact.chunks {
+        // Primary decider.
         {
             let mut transcript = RP2::OffCircuit::new(pp.secondary.params().ro_constant().clone());
             if let Err(e) = VanillaFS::<C1, { CONSISTENCY_MARKERS_COUNT }>::verify_decider(
@@ -583,33 +569,7 @@ where
             }
         }
 
-        // ------- Accumulator gate partial verify -------
-        match {
-            let mut transcript = RP1::OffCircuit::new(pp.primary.params().ro_constant().clone());
-            verify_secondary_gate_identity_partial::<C2>(
-                &gate_params,
-                &chunk.secondary_relaxed_instance,
-                pp.secondary.S(),
-                &chunk.secondary_acc_gate_partial,
-                &mut transcript,
-            )
-        } {
-            Ok(verify_data) => {
-                for (col_idx, input) in verify_data.columns.into_iter().enumerate() {
-                    acc_gate_column_inputs[col_idx].push(input);
-                }
-                acc_gate_e_inputs.push(verify_data.e);
-            }
-            Err(err) => {
-                errors.push(VerificationError::NotSat {
-                    err,
-                    is_primary: false,
-                    is_relaxed: true,
-                });
-            }
-        }
-
-        // ------- Accumulator perm partial verify -------
+        // Accumulator permutation partial verify.
         match {
             let mut transcript = RP1::OffCircuit::new(pp.primary.params().ro_constant().clone());
             let instances: Vec<C2::ScalarExt> = chunk
@@ -625,56 +585,27 @@ where
                 &mut transcript,
             )
         } {
-            Ok(verify_data) => {
-                acc_perm_z_triple_inputs.push(verify_data.z_triple);
-                acc_perm_cross_inputs.push(verify_data.cross);
+            Ok(vd) => {
+                acc_perm_z_triple_inputs.push(vd.z_triple);
+                acc_perm_cross_inputs.push(vd.cross);
             }
-            Err(err) => {
-                errors.push(VerificationError::NotSat {
-                    err,
-                    is_primary: false,
-                    is_relaxed: true,
-                });
-            }
+            Err(err) => errors.push(VerificationError::NotSat {
+                err,
+                is_primary: false,
+                is_relaxed: true,
+            }),
         }
 
-        // ------- Dangling gate partial verify -------
+        // Dangling permutation partial verify.
         let dangling_U = RelaxedPlonkInstance::<C2, { CONSISTENCY_MARKERS_COUNT }>::from(
             chunk.dangling_secondary_instance.clone(),
         );
-
         match {
             let mut transcript = RP1::OffCircuit::new(pp.primary.params().ro_constant().clone());
-            verify_secondary_gate_identity_partial::<C2>(
-                &gate_params,
-                &dangling_U,
-                pp.secondary.S(),
-                &chunk.secondary_dangling_gate_partial,
-                &mut transcript,
-            )
-        } {
-            Ok(verify_data) => {
-                for (col_idx, input) in verify_data.columns.into_iter().enumerate() {
-                    dangling_gate_column_inputs[col_idx].push(input);
-                }
-                dangling_gate_e_inputs.push(verify_data.e);
-            }
-            Err(err) => {
-                errors.push(VerificationError::NotSat {
-                    err,
-                    is_primary: false,
-                    is_relaxed: false,
-                });
-            }
-        }
-
-        // ------- Dangling perm partial verify -------
-        match {
-            let mut transcript = RP1::OffCircuit::new(pp.primary.params().ro_constant().clone());
-            let markers = GetConsistencyMarkers::<
-                { CONSISTENCY_MARKERS_COUNT },
-                _,
-            >::get_consistency_markers(&chunk.dangling_secondary_instance);
+            let markers =
+                GetConsistencyMarkers::<{ CONSISTENCY_MARKERS_COUNT }, _>::get_consistency_markers(
+                    &chunk.dangling_secondary_instance,
+                );
             verify_secondary_permutation_partial::<C2>(
                 &perm_params,
                 &markers.to_vec(),
@@ -684,45 +615,83 @@ where
                 &mut transcript,
             )
         } {
-            Ok(verify_data) => {
-                dangling_perm_z_triple_inputs.push(verify_data.z_triple);
-                dangling_perm_cross_inputs.push(verify_data.cross);
+            Ok(vd) => {
+                dangling_perm_z_triple_inputs.push(vd.z_triple);
+                dangling_perm_cross_inputs.push(vd.cross);
             }
-            Err(err) => {
-                errors.push(VerificationError::NotSat {
-                    err,
-                    is_primary: false,
-                    is_relaxed: false,
-                });
-            }
+            Err(err) => errors.push(VerificationError::NotSat {
+                err,
+                is_primary: false,
+                is_relaxed: false,
+            }),
         }
 
-        // ------- Consistency markers -------
-        if let Err(marker_errs) = verify_chunk_consistency_markers::<A1, A2, T, _, _, _, _, _, _>(pp, chunk) {
+        // Consistency markers.
+        if let Err(marker_errs) = verify_chunk_consistency_markers(pp, chunk) {
             errors.extend(marker_errs);
         }
+
+        acc_instances.push(chunk.secondary_relaxed_instance.clone());
+        dangling_instances.push(dangling_U);
     }
 
-    drop(_s);
-
-    // Short-circuit on per-chunk failures: don't bother with IPA batches if
-    // any sumcheck or marker check failed.
     if !errors.is_empty() {
         return Err(Error::VerifyFailed(errors));
     }
 
     // ----------------------------------------------------------------
-    // Phase 2: Verify each batched IPA.
+    // Phase 2: Verify batched gate proofs (one per side).
     // ----------------------------------------------------------------
-    let _s = info_span!("phase_2_batched_ipa_verify").entered();
+    {
+        let mut transcript = fresh_slot_transcript::<C2, RP1::OffCircuit>(
+            pp.primary.params().ro_constant().clone(),
+            b"batched_acc_gate",
+        );
+        if let Err(err) = verify_batched_gate_identity::<C2>(
+            &gate_params,
+            &artifact.batched_gates.acc_gate,
+            &acc_instances,
+            pp.secondary.S(),
+            &secondary_ipa_params,
+            &mut transcript,
+        ) {
+            errors.push(VerificationError::NotSat {
+                err,
+                is_primary: false,
+                is_relaxed: true,
+            });
+        }
+    }
+    {
+        let mut transcript = fresh_slot_transcript::<C2, RP1::OffCircuit>(
+            pp.primary.params().ro_constant().clone(),
+            b"batched_dangling_gate",
+        );
+        if let Err(err) = verify_batched_gate_identity::<C2>(
+            &gate_params,
+            &artifact.batched_gates.dangling_gate,
+            &dangling_instances,
+            pp.secondary.S(),
+            &secondary_ipa_params,
+            &mut transcript,
+        ) {
+            errors.push(VerificationError::NotSat {
+                err,
+                is_primary: false,
+                is_relaxed: false,
+            });
+        }
+    }
 
-    let verify_slot = |slot_inputs: Vec<ChunkIpaVerifyInput<C2>>,
-                       generators: &[C2],
-                       proof: &BatchedIpaProof<C2>,
-                       label: &[u8]|
-     -> Result<(), crate::nifs::sangria::VerifyError> {
+    // ----------------------------------------------------------------
+    // Phase 3: Verify batched permutation IPAs.
+    // ----------------------------------------------------------------
+    let verify_perm_slot = |slot_inputs: &[ChunkIpaVerifyInput<C2>],
+                            gens: &[C2],
+                            proof: &BatchedIpaProof<C2>,
+                            label: &[u8]| {
         let inputs = BatchedIpaVerifyInputs {
-            generators,
+            generators: gens,
             aux: &secondary_ipa_params.aux,
             b_chunks: slot_inputs.iter().map(|s| s.b.clone()).collect(),
             commits: slot_inputs.iter().map(|s| s.commit).collect(),
@@ -735,121 +704,41 @@ where
         batched_ipa_verify(&inputs, proof, &mut transcript)
     };
 
-    // Accumulator side.
-    for col_idx in 0..num_advice {
-        let gens = &secondary_ipa_params.ck[col_idx * n_secondary..(col_idx + 1) * n_secondary];
-        let label = format!("acc_gate_col_{}", col_idx);
-        if let Err(err) = verify_slot(
-            acc_gate_column_inputs[col_idx].clone(),
-            gens,
-            &artifact.batched_ipas.acc_gate_columns[col_idx],
-            label.as_bytes(),
-        ) {
+    for (inputs, gens, proof, label) in [
+        (
+            &acc_perm_z_triple_inputs,
+            &secondary_ipa_params.ck[..z_len],
+            &artifact.batched_perm_ipas.acc_perm_z_triple,
+            b"acc_perm_z_triple".as_slice(),
+        ),
+        (
+            &acc_perm_cross_inputs,
+            &secondary_ipa_params.ck[..n_w],
+            &artifact.batched_perm_ipas.acc_perm_cross,
+            b"acc_perm_cross".as_slice(),
+        ),
+        (
+            &dangling_perm_z_triple_inputs,
+            &secondary_ipa_params.ck[..z_len],
+            &artifact.batched_perm_ipas.dangling_perm_z_triple,
+            b"dangling_perm_z_triple".as_slice(),
+        ),
+        (
+            &dangling_perm_cross_inputs,
+            &secondary_ipa_params.ck[..n_w],
+            &artifact.batched_perm_ipas.dangling_perm_cross,
+            b"dangling_perm_cross".as_slice(),
+        ),
+    ] {
+        let is_relaxed = label.starts_with(b"acc");
+        if let Err(err) = verify_perm_slot(inputs, gens, proof, label) {
             errors.push(VerificationError::NotSat {
                 err,
                 is_primary: false,
-                is_relaxed: true,
+                is_relaxed,
             });
         }
     }
-
-    if let Err(err) = verify_slot(
-        acc_gate_e_inputs,
-        &secondary_ipa_params.ck[..n_secondary],
-        &artifact.batched_ipas.acc_gate_e,
-        b"acc_gate_e",
-    ) {
-        errors.push(VerificationError::NotSat {
-            err,
-            is_primary: false,
-            is_relaxed: true,
-        });
-    }
-
-    if let Err(err) = verify_slot(
-        acc_perm_z_triple_inputs,
-        &secondary_ipa_params.ck[..z_len],
-        &artifact.batched_ipas.acc_perm_z_triple,
-        b"acc_perm_z_triple",
-    ) {
-        errors.push(VerificationError::NotSat {
-            err,
-            is_primary: false,
-            is_relaxed: true,
-        });
-    }
-
-    if let Err(err) = verify_slot(
-        acc_perm_cross_inputs,
-        &secondary_ipa_params.ck[..n_w],
-        &artifact.batched_ipas.acc_perm_cross,
-        b"acc_perm_cross",
-    ) {
-        errors.push(VerificationError::NotSat {
-            err,
-            is_primary: false,
-            is_relaxed: true,
-        });
-    }
-
-    // Dangling side.
-    for col_idx in 0..num_advice {
-        let gens = &secondary_ipa_params.ck[col_idx * n_secondary..(col_idx + 1) * n_secondary];
-        let label = format!("dangling_gate_col_{}", col_idx);
-        if let Err(err) = verify_slot(
-            dangling_gate_column_inputs[col_idx].clone(),
-            gens,
-            &artifact.batched_ipas.dangling_gate_columns[col_idx],
-            label.as_bytes(),
-        ) {
-            errors.push(VerificationError::NotSat {
-                err,
-                is_primary: false,
-                is_relaxed: false,
-            });
-        }
-    }
-
-    if let Err(err) = verify_slot(
-        dangling_gate_e_inputs,
-        &secondary_ipa_params.ck[..n_secondary],
-        &artifact.batched_ipas.dangling_gate_e,
-        b"dangling_gate_e",
-    ) {
-        errors.push(VerificationError::NotSat {
-            err,
-            is_primary: false,
-            is_relaxed: false,
-        });
-    }
-
-    if let Err(err) = verify_slot(
-        dangling_perm_z_triple_inputs,
-        &secondary_ipa_params.ck[..z_len],
-        &artifact.batched_ipas.dangling_perm_z_triple,
-        b"dangling_perm_z_triple",
-    ) {
-        errors.push(VerificationError::NotSat {
-            err,
-            is_primary: false,
-            is_relaxed: false,
-        });
-    }
-
-    if let Err(err) = verify_slot(
-        dangling_perm_cross_inputs,
-        &secondary_ipa_params.ck[..n_w],
-        &artifact.batched_ipas.dangling_perm_cross,
-        b"dangling_perm_cross",
-    ) {
-        errors.push(VerificationError::NotSat {
-            err,
-            is_primary: false,
-            is_relaxed: false,
-        });
-    }
-
-    drop(_s);
 
     if errors.is_empty() {
         Ok(())
