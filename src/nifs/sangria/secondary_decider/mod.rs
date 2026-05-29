@@ -7,6 +7,7 @@
 //! on the secondary, without revealing the witness.
 
 pub mod batched_gate;
+pub mod batched_permutation;
 pub mod eval_expr;
 pub mod gate;
 pub mod msm_accumulator;

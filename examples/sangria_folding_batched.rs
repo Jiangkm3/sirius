@@ -38,7 +38,7 @@ const TABLE_SIZE: usize = 17;
 const COMMITMENT_KEY_SIZE: usize = 21;
 
 /// Number of chunks. Must be a power of 2 for the batched IPA primitive.
-const NUM_CHUNKS: usize = 2;
+const NUM_CHUNKS: usize = 4;
 
 const INDIVIDUAL_ARTIFACT_PREFIX: &str = "artifact_chunk_";
 const BATCHED_ARTIFACT_PATH: &str = "artifact_batched.data";
@@ -436,11 +436,10 @@ fn main() {
 
     let batched_size = batched_artifact.get_total_size();
     println!(
-        "  Batched: total {:.2} KB (chunks {:.2}, gates {:.2}, perm IPAs {:.2})",
+        "  Batched: total {:.2} KB (chunks {:.2}, secondary decider {:.2})",
         batched_artifact.get_total_size() as f64 / 1024.0,
         batched_artifact.get_chunks_size() as f64 / 1024.0,
-        batched_artifact.get_batched_gates_size() as f64 / 1024.0,
-        batched_artifact.get_batched_perm_ipas_size() as f64 / 1024.0,
+        batched_artifact.get_batched_secondary_size() as f64 / 1024.0,
     );
 
     let savings = total_individual as i64 - batched_size as i64;
