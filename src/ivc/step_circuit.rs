@@ -3,7 +3,7 @@ use tracing::*;
 use super::sangria::fold_relaxed_plonk_instance_chip;
 pub use crate::halo2_proofs::{
     circuit::{AssignedCell, Layouter},
-    plonk::ConstraintSystem,
+    plonk::{Advice, Column, ConstraintSystem},
 };
 use crate::{
     ff::PrimeField,
@@ -75,6 +75,30 @@ pub trait StepCircuit<const ARITY: usize, F: PrimeField> {
     ///
     /// This setup is crucial for the functioning of the IVC-based system.
     fn configure(cs: &mut ConstraintSystem<F>) -> Self::Config;
+
+    /// Whether this step circuit places Nebula-style shared values in a dedicated advice column.
+    ///
+    /// When `true`, the step-folding circuit allocates that column as advice column 0, before
+    /// anything else, and passes it to [`StepCircuit::configure_with_shared_column`]. Every
+    /// step instance then carries one extra witness commitment: the commitment to that column
+    /// alone, appended after the per-round commitments. Because the column is always column 0,
+    /// the commitment only depends on the values placed in it, so two different step circuits
+    /// that place the same values (from row 0) produce the same commitment.
+    ///
+    /// The step circuit must assign the shared column in a region of its own (no other columns),
+    /// so the floor planner places it at row 0.
+    const SHARED_COLUMN: bool = false;
+
+    /// Configure the step circuit given its dedicated shared-value column.
+    ///
+    /// Only called when [`StepCircuit::SHARED_COLUMN`] is `true`; the default ignores the column.
+    fn configure_with_shared_column(
+        cs: &mut ConstraintSystem<F>,
+        shared: Column<Advice>,
+    ) -> Self::Config {
+        let _ = shared;
+        Self::configure(cs)
+    }
 
     /// Sythesize the circuit for a computation step and return variable
     /// that corresponds to the output of the step z_{i+1}

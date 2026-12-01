@@ -112,6 +112,9 @@ pub struct GateDeciderVerifierParam<C: CurveAffine> {
     pub selector_commitments: Vec<C>,
     pub ipa_params: IpaParams<C>,
     pub perm_params: PermutationParams<C>,
+    /// Shared advice column, if the structure has one (see `PlonkStructure::shared_column`).
+    /// Its per-column commitment must equal the folded shared-column commitment.
+    pub shared_column: Option<usize>,
 }
 
 /// Index-range layout for Query::index resolution.
@@ -189,6 +192,7 @@ where
 
     let gate_expression = S.custom_gates_lookup_compressed.homogeneous().clone();
     let k = S.k;
+    let shared_column = S.shared_column();
 
     // build permutation preprocessing.
     let perm_params =
@@ -215,6 +219,7 @@ where
         selector_commitments,
         ipa_params,
         perm_params,
+        shared_column,
     };
 
     Ok((pp, vp))
@@ -656,10 +661,27 @@ where
             .fold(C::CurveExt::identity(), |acc, c| acc + c.to_curve())
             .to_affine();
 
-        if U.W_commitments.len() != 1 || reconstructed != U.W_commitments[0] {
+        // One round commitment, plus the shared-column commitment when there is one.
+        let expected_num_commitments = 1 + usize::from(vp.shared_column.is_some());
+        if U.W_commitments.len() != expected_num_commitments
+            || reconstructed != U.W_commitments[0]
+        {
             return Err(VerifyError::OpeningFailed {
                 error: "round commitment reconstruction mismatch".into(),
             });
+        }
+
+        // Nebula-style shared column: the proof's commitment to that column (bound to the
+        // folded witness by the openings below) must equal the folded shared-column commitment.
+        // By linearity of folding, this holds iff every folded step committed its shared column
+        // honestly, which is what the incremental commitment chained in the paired circuit
+        // relies on.
+        if let Some(col) = vp.shared_column {
+            if proof.advice_column_commitments.get(col) != Some(&U.W_commitments[1]) {
+                return Err(VerifyError::OpeningFailed {
+                    error: "shared column commitment mismatch".into(),
+                });
+            }
         }
 
         // ----------------------------------------------------------------

@@ -8,3 +8,6 @@ pub mod step_folding_circuit;
 
 pub use incrementally_verifiable_computation::IVC;
 pub use public_params::{CircuitPublicParamsInput, PublicParams};
+
+#[cfg(test)]
+mod shared_column_tests;

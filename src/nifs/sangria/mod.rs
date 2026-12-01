@@ -1,8 +1,6 @@
 use std::sync::Arc;
 use std::{marker::PhantomData, num::NonZeroUsize};
 
-use count_to_non_zero::CountToNonZeroExt;
-use itertools::Itertools;
 use rayon::prelude::*;
 use some_to_err::ErrOr;
 use tracing::*;
@@ -443,16 +441,12 @@ where
 
     pub fn is_sat_witness_commit(
         ck: &CommitmentKey<C>,
+        S: &PlonkStructure<C::ScalarExt>,
         acc: &RelaxedPlonkTrace<C, MARKERS_LEN>,
     ) -> Result<(), VerifyError> {
         let RelaxedPlonkTrace { U, W } = acc;
-        U.W_commitments
-            .iter()
-            .zip_eq(W.W.iter())
-            .filter_map(|(Ci, Wi)| ck.commit(Wi).unwrap().ne(Ci).then_some(()))
-            .count_to_non_zero()
-            .map(|mismatch_count| plonk::Error::CommitmentMismatch { mismatch_count })
-            .err_or(())?;
+        // Per-round commitments, plus the shared-column commitment when the structure has one.
+        S.check_witness_commitments(ck, &U.W_commitments, &W.W)?;
 
         if ck.commit(&W.E).unwrap().ne(&U.E_commitment) {
             return Err(VerifyError::ECommitmentMismatch);
@@ -515,7 +509,7 @@ where
         if let Err(err) = Self::is_sat_permutation(S, acc) {
             errors.push(err);
         }
-        if let Err(err) = Self::is_sat_witness_commit(ck, acc) {
+        if let Err(err) = Self::is_sat_witness_commit(ck, S, acc) {
             errors.push(err);
         }
         if let Err(err) = Self::is_sat_pub_instances(acc, pub_instances) {

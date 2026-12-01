@@ -12,7 +12,10 @@
 use std::{cell::OnceCell, num::NonZeroUsize, time::Instant};
 
 use count_to_non_zero::*;
-use halo2_proofs::arithmetic::CurveAffine;
+use halo2_proofs::{
+    arithmetic::{best_multiexp, CurveAffine},
+    halo2curves::group::Curve,
+};
 use itertools::Itertools;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -158,6 +161,11 @@ pub struct PlonkStructure<F: PrimeField> {
 
     pub(crate) permutation_data: PermutationData,
     pub(crate) lookup_arguments: Option<lookup::Arguments<F>>,
+
+    /// Advice column holding Nebula-style shared values, if any (see
+    /// [`crate::ivc::StepCircuit::SHARED_COLUMN`]). When set, every instance carries one extra
+    /// commitment, to this column alone, after the per-round commitments.
+    pub(crate) shared_column: Option<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -217,7 +225,7 @@ impl<F: PrimeField> From<&PlonkStructure<F>> for PlonkTraceArgs {
         Self {
             num_io: value.num_io.clone(),
             num_challenges: value.num_challenges,
-            num_witness: value.round_sizes.len(),
+            num_witness: value.num_commitments(),
             k_table_size: value.k,
             round_sizes: value.round_sizes.clone().into_boxed_slice(),
         }
@@ -285,6 +293,37 @@ impl<C: CurveAffine, F: PrimeField, RO: ROTrait<F>> AbsorbInRO<F, RO> for PlonkI
 }
 
 impl<F: PrimeField> PlonkStructure<F> {
+    /// Number of witness commitments in an instance: one per prover round, plus the
+    /// shared-column commitment when [`PlonkStructure::shared_column`] is set.
+    pub fn num_commitments(&self) -> usize {
+        self.round_sizes.len() + usize::from(self.shared_column.is_some())
+    }
+
+    /// The shared advice column, if any.
+    pub fn shared_column(&self) -> Option<usize> {
+        self.shared_column
+    }
+
+    /// Commitment to the shared column alone, using that column's generators
+    /// `ck[col * 2^k .. (col + 1) * 2^k]`: the same slice the decider uses for its per-column
+    /// advice commitments. `W1` is the round-1 witness (advice columns, column-major, each padded
+    /// to `2^k`).
+    pub fn commit_shared_column<C: CurveAffine<ScalarExt = F>>(
+        &self,
+        ck: &CommitmentKey<C>,
+        W1: &[F],
+    ) -> Option<C> {
+        self.shared_column.map(|col| {
+            let n = 1usize << self.k;
+            let range = col * n..(col + 1) * n;
+            assert!(
+                range.end <= W1.len() && range.end <= ck.len(),
+                "shared column {col} out of range of the witness or commitment key"
+            );
+            best_multiexp(&W1[range.clone()], &ck[range]).to_affine()
+        })
+    }
+
     /// return the index offset of fixed variables(i.e. not folded)
     pub fn num_non_fold_vars(&self) -> usize {
         self.fixed_columns.len() + self.selectors.len()
@@ -360,15 +399,37 @@ impl<F: PrimeField> PlonkStructure<F> {
             return Err(Error::LogDerivativeNotSat);
         }
 
-        U.W_commitments
+        self.check_witness_commitments(ck, &U.W_commitments, &W.W)
+    }
+
+    /// Check an instance's witness commitments against the witness: one commitment per prover
+    /// round, then (when [`PlonkStructure::shared_column`] is set) the shared-column commitment.
+    pub fn check_witness_commitments<C: CurveAffine<ScalarExt = F>>(
+        &self,
+        ck: &CommitmentKey<C>,
+        W_commitments: &[C],
+        W: &[Vec<F>],
+    ) -> Result<(), Error> {
+        if W_commitments.len() != self.num_commitments() || W.len() != self.round_sizes.len() {
+            return Err(Error::CommitmentMismatch {
+                mismatch_count: NonZeroUsize::MIN,
+            });
+        }
+        let (round_commitments, shared_commitment) = W_commitments.split_at(W.len());
+
+        let shared_mismatch = shared_commitment
+            .first()
+            .zip(W.first().and_then(|W1| self.commit_shared_column(ck, W1)))
+            .is_some_and(|(stored, computed)| stored != &computed);
+
+        round_commitments
             .iter()
-            .zip_eq(W.W.iter())
+            .zip_eq(W.iter())
             .filter_map(|(Ci, Wi)| ck.commit(Wi).unwrap().ne(Ci).then_some(()))
+            .chain(shared_mismatch.then_some(()))
             .count_to_non_zero()
             .map(|mismatch_count| Error::CommitmentMismatch { mismatch_count })
-            .err_or(())?;
-
-        Ok(())
+            .err_or(())
     }
 
     // permutation check for folding instance-witness pair
@@ -418,7 +479,7 @@ impl<F: PrimeField> PlonkStructure<F> {
 
     pub fn dry_run_sps_protocol<C: CurveAffine<ScalarExt = F>>(&self) -> PlonkTrace<C> {
         PlonkTrace {
-            u: PlonkInstance::new(&self.num_io, self.num_challenges, self.round_sizes.len()),
+            u: PlonkInstance::new(&self.num_io, self.num_challenges, self.num_commitments()),
             w: PlonkWitness::new(&self.round_sizes),
         }
     }
@@ -435,13 +496,22 @@ impl<F: PrimeField> PlonkStructure<F> {
         ro_nark: &mut RO,
     ) -> Result<PlonkTrace<C>, SpsError> {
         debug!("run sps for {} challenges", self.num_challenges);
-        match self.num_challenges {
+        let mut trace = match self.num_challenges {
             0 => self.run_sps_protocol_0(instances, advice, ck),
             1 => self.run_sps_protocol_1(instances, advice, ck, ro_nark),
             2 => self.run_sps_protocol_2(instances, advice, ck, ro_nark),
             3 => self.run_sps_protocol_3(instances, advice, ck, ro_nark),
             challenges_count => Err(SpsError::UnsupportedChallengesCount { challenges_count }),
+        }?;
+
+        // Nebula-style shared-column commitment, appended after the per-round commitments. It is
+        // not absorbed into the SPS challenges (those only bind the round commitments); it is
+        // bound by the folding challenge, which absorbs every instance commitment, and checked
+        // against the folded witness by the decider.
+        if let Some(C_shared) = self.commit_shared_column(ck, &trace.w.W[0]) {
+            trace.u.W_commitments.push(C_shared);
         }
+        Ok(trace)
     }
 
     /// run 0-round special soundness protocol

@@ -15,7 +15,7 @@ use crate::{
             consistency_markers_computation::ConsistencyMarkerComputation,
             public_params::PublicParams,
         },
-        step_folding_circuit::{StepFoldingCircuit, StepInputs},
+        step_folding_circuit::{chain_shared_commitment, StepFoldingCircuit, StepInputs},
     },
     main_gate::MainGateConfig,
     nifs::{
@@ -402,8 +402,21 @@ where
         // ---------------------------------------------------------------
         // Secondary pre-round setup
         // ---------------------------------------------------------------
-        let secondary_z_output =
+        let mut secondary_z_output =
             secondary.process_step(&secondary_z_0, pp.secondary.k_table_size())?;
+        // Base case: the secondary circuit chains the shared-column commitment of its input
+        // accumulator, which here is primary step 0's instance.
+        if pp.secondary.params().chain_paired_shared_commitment() {
+            secondary_z_output[0] = chain_shared_commitment::<Cycle::C1, RP2::OffCircuit>(
+                pp.secondary.params().ro_constant().clone(),
+                secondary_z_output[0],
+                primary_relaxed_trace
+                    .U
+                    .W_commitments
+                    .last()
+                    .expect("shared commitment in primary instance"),
+            );
+        }
 
         let secondary_consistency_marker = {
             let _s = info_span!("generate_instance");
@@ -671,8 +684,21 @@ where
         debug!("start fold step with folding 'primary' by 'secondary'");
 
         // --- secondary.process_step ---
-        let next_secondary_z_i =
+        let mut next_secondary_z_i =
             secondary.process_step(&self.secondary.z_i, pp.secondary.k_table_size())?;
+        // The secondary circuit chains the shared-column commitment of the primary instance it
+        // folds at this step.
+        if pp.secondary.params().chain_paired_shared_commitment() {
+            next_secondary_z_i[0] = chain_shared_commitment::<Cycle::C1, RP2::OffCircuit>(
+                pp.secondary.params().ro_constant().clone(),
+                next_secondary_z_i[0],
+                primary_plonk_trace[0]
+                    .u
+                    .W_commitments
+                    .last()
+                    .expect("shared commitment in primary instance"),
+            );
+        }
 
         // --- consistency marker generation (secondary) ---
         let secondary_consistency_marker = [
@@ -877,6 +903,12 @@ where
 
     pub fn primary_zi(&self) -> &[<Cycle::C1 as PrimeCurveAffine>::Scalar; A1] {
         &self.primary.z_i
+    }
+
+    /// Current secondary state. With a shared-column primary, `secondary_zi()[0]` is the running
+    /// hash of the primary steps' shared-column commitments (see `StepCircuit::SHARED_COLUMN`).
+    pub fn secondary_zi(&self) -> &[<Cycle::C2 as PrimeCurveAffine>::Scalar; A2] {
+        &self.secondary.z_i
     }
 
     pub fn change_zi(&mut self, new_zi: [<Cycle::C1 as PrimeCurveAffine>::Scalar; A1]) {

@@ -59,15 +59,24 @@ impl<C: CurveAffine> CommitmentKey<C> {
 
         let mut reader = Shake256::default().chain(label).finalize_xof();
 
-        let ck_proj: Box<[_]> = iter::repeat_with(|| {
-            let mut buffer = [0u8; 32];
-            reader.read_exact(&mut buffer).unwrap();
-            buffer
-        })
-        .take(n)
-        .par_bridge()
-        .map(|uniform_byte| (C::CurveExt::hash_to_curve("from_uniform_bytes"))(&uniform_byte))
-        .collect();
+        // Read the seeds sequentially, in chunks, and hash each chunk with an *indexed* parallel
+        // iterator, which keeps the order. (A `par_bridge` over the seed stream does not: it
+        // returned the generators in a different order on every call, so two keys set up with
+        // the same label disagreed.)
+        const CHUNK: usize = 1 << 16;
+        let mut ck_proj: Vec<C::CurveExt> = Vec::with_capacity(n);
+        let mut seeds = vec![[0u8; 32]; CHUNK.min(n)];
+        while ck_proj.len() < n {
+            let len = CHUNK.min(n - ck_proj.len());
+            for seed in &mut seeds[..len] {
+                reader.read_exact(seed).unwrap();
+            }
+            ck_proj.par_extend(
+                seeds[..len]
+                    .par_iter()
+                    .map(|seed| (C::CurveExt::hash_to_curve("from_uniform_bytes"))(seed)),
+            );
+        }
 
         let mut ck: Box<[C]> = iter::repeat(C::identity()).take(n).collect();
         parallelize(&mut ck, |(ck, start)| {
@@ -192,6 +201,17 @@ mod file_tests {
 
     use super::*;
     use crate::halo2curves::bn256::G1Affine;
+
+    /// Same label, same generators, in the same order: keys set up independently (e.g. one per
+    /// IVC chain) must agree. Spans several seed chunks.
+    #[test]
+    fn setup_is_deterministic() {
+        const K: usize = 17;
+        let a = CommitmentKey::<G1Affine>::setup(K, b"label");
+        let b = CommitmentKey::<G1Affine>::setup(K, b"label");
+        assert_eq!(a, b);
+        assert_ne!(a, CommitmentKey::<G1Affine>::setup(K, b"other"));
+    }
 
     #[traced_test]
     #[test]

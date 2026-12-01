@@ -17,7 +17,7 @@ use crate::{
     halo2curves::CurveAffine,
     ivc::{
         self,
-        step_folding_circuit::{StepFoldingCircuit, StepInputs},
+        step_folding_circuit::{chain_shared_commitment, StepFoldingCircuit, StepInputs},
     },
     main_gate::MainGateConfig,
     nifs::{
@@ -112,8 +112,10 @@ where
         ro_constant: RP::Args,
         limb_width: NonZeroUsize,
         n_limbs: NonZeroUsize,
+        chain_paired_shared_commitment: bool,
     ) -> Result<Self, Error> {
-        let params = StepParams::new(limb_width, n_limbs, ro_constant);
+        let params = StepParams::new(limb_width, n_limbs, ro_constant)
+            .with_paired_shared_commitment(chain_paired_shared_commitment);
 
         Ok(Self {
             S,
@@ -261,7 +263,8 @@ where
             let _primary_span = info_span!("primary").entered();
 
             let primary_step_params =
-                StepParams::new(limb_width, limbs_count, primary.ro_constant.clone());
+                StepParams::new(limb_width, limbs_count, primary.ro_constant.clone())
+                    .with_paired_shared_commitment(SC2::SHARED_COLUMN);
 
             let primary_sfc = StepFoldingCircuit::<'_, A1, C2, SC1, RP1::OnCircuit, MAIN_GATE_T> {
                 step_circuit: primary.step_circuit,
@@ -277,15 +280,20 @@ where
             let primary_instances =
                 primary_sfc.instances([C1::Scalar::ZERO; CONSISTENCY_MARKERS_COUNT]);
 
-            CircuitRunner::new(primary.k_table_size, primary_sfc, primary_instances)
-                .try_collect_plonk_structure()
+            let mut primary_S =
+                CircuitRunner::new(primary.k_table_size, primary_sfc, primary_instances)
+                    .try_collect_plonk_structure()?;
+            // The step-folding circuit puts the shared column at advice column 0.
+            primary_S.shared_column = SC1::SHARED_COLUMN.then_some(0);
+            Result::<_, Error>::Ok(primary_S)
         }?;
 
         let (secondary_S, secondary_initial_plonk_trace) = {
             let _secondary_span = info_span!("secondary").entered();
 
             let secondary_initial_step_params =
-                StepParams::new(limb_width, limbs_count, secondary.ro_constant.clone());
+                StepParams::new(limb_width, limbs_count, secondary.ro_constant.clone())
+                    .with_paired_shared_commitment(SC1::SHARED_COLUMN);
 
             let secondary_initial_step_input = StepInputs::without_witness::<
                 StepFoldingCircuit<'_, A1, C2, SC1, RP1::OnCircuit, MAIN_GATE_T>,
@@ -314,9 +322,25 @@ where
                     public_params_hash: &secondary_initial_step_input.public_params_hash,
                     step: 1,
                     z_0: &secondary_initial_step_input.z_0,
-                    z_i: &secondary
-                        .step_circuit
-                        .process_step(&secondary_initial_step_input.z_0, secondary.k_table_size)?,
+                    z_i: &{
+                        let mut z_i = secondary.step_circuit.process_step(
+                            &secondary_initial_step_input.z_0,
+                            secondary.k_table_size,
+                        )?;
+                        // Base case: the chained commitment is the input accumulator's.
+                        if SC1::SHARED_COLUMN {
+                            z_i[0] = chain_shared_commitment::<C1, RP2::OffCircuit>(
+                                secondary.ro_constant.clone(),
+                                z_i[0],
+                                secondary_initial_step_input
+                                    .U
+                                    .W_commitments
+                                    .last()
+                                    .expect("shared commitment in U"),
+                            );
+                        }
+                        z_i
+                    },
                     relaxed: &secondary_initial_step_input.U.clone(),
                     limb_width,
                     limbs_count,
@@ -362,6 +386,7 @@ where
                 primary.ro_constant,
                 limb_width,
                 limbs_count,
+                SC2::SHARED_COLUMN,
             )?,
             secondary: CircuitPublicParams::new(
                 secondary_S,
@@ -369,6 +394,7 @@ where
                 secondary.ro_constant,
                 limb_width,
                 limbs_count,
+                SC1::SHARED_COLUMN,
             )?,
             secondary_initial_plonk_trace,
             digest_1: C1::identity(),

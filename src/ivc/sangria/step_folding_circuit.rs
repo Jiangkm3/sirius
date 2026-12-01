@@ -6,10 +6,13 @@ use serde::Serialize;
 use tracing::*;
 
 use crate::{
+    constants::NUM_HASH_BITS,
     ff::{Field, FromUniformBytes, PrimeField, PrimeFieldBits},
+    gadgets::ecc::EccChip,
     halo2_proofs::{
         circuit::{floor_planner, Layouter, Value},
         plonk::{Circuit, Column, ConstraintSystem, Error as Halo2PlonkError, Instance},
+        poly::Rotation,
     },
     halo2curves::CurveAffine,
     ivc::{
@@ -21,13 +24,13 @@ use crate::{
         },
         StepCircuit,
     },
-    main_gate::{AdviceCyclicAssignor, MainGate, MainGateConfig, RegionCtx},
+    main_gate::{AdviceCyclicAssignor, MainGate, MainGateConfig, RegionCtx, WrapValue},
     nifs::sangria::{
         self,
         accumulator::{FoldablePlonkInstance, RelaxedPlonkInstance},
     },
     plonk::PlonkInstance,
-    poseidon::ROCircuitTrait,
+    poseidon::{ROCircuitTrait, ROTrait},
     table::ConstraintSystemMetainfo,
 };
 
@@ -41,6 +44,12 @@ where
     limb_width: NonZeroUsize,
     limbs_count: NonZeroUsize,
     ro_constant: RO::Args,
+    /// Whether the paired circuit's instances carry a shared-column commitment (Nebula-style; see
+    /// [`StepCircuit::SHARED_COLUMN`]). When set, this step-folding circuit chains that commitment
+    /// into `z[0]`: `z_out[0] = H(step_circuit_out[0], C_shared)`, where `C_shared` is taken from
+    /// the instance actually folded at this step. `z[0]` then holds a running hash of the paired
+    /// chain's shared-column commitments (its incremental commitment, IC).
+    chain_paired_shared_commitment: bool,
 }
 
 impl<F, RO> StepParams<F, RO>
@@ -53,7 +62,18 @@ where
             limb_width,
             limbs_count,
             ro_constant,
+            chain_paired_shared_commitment: false,
         }
+    }
+
+    /// Enable chaining of the paired circuit's shared-column commitment into `z[0]`.
+    pub fn with_paired_shared_commitment(mut self, enabled: bool) -> Self {
+        self.chain_paired_shared_commitment = enabled;
+        self
+    }
+
+    pub fn chain_paired_shared_commitment(&self) -> bool {
+        self.chain_paired_shared_commitment
     }
 
     pub fn limb_width(&self) -> NonZeroUsize {
@@ -77,6 +97,10 @@ where
             .field("limb_width", &self.limb_width)
             .field("n_limbs", &self.limbs_count)
             .field("ro_constant", &self.ro_constant)
+            .field(
+                "chain_paired_shared_commitment",
+                &self.chain_paired_shared_commitment,
+            )
             .finish()
     }
 }
@@ -145,18 +169,28 @@ where
             .collect()
     }
 
-    pub fn without_witness<PairedCircuit: Circuit<C::Scalar>>(
+    pub fn without_witness<PairedCircuit: Circuit<C::Scalar> + PairedSharedColumn>(
         k_table_size: u32,
         native_num_io: &[usize],
         paired_num_io: &[usize],
         step_pp: &'link StepParams<C::Base, RO>,
     ) -> Self {
+        assert_eq!(
+            step_pp.chain_paired_shared_commitment(),
+            PairedCircuit::SHARED_COLUMN,
+            "step params must chain the paired shared-column commitment exactly when the paired \
+             circuit has a shared column"
+        );
+
         let mut cs = ConstraintSystem::<C::Scalar>::default();
 
         PairedCircuit::configure(&mut cs);
 
         let constraint_system_metainfo =
             ConstraintSystemMetainfo::build(k_table_size as usize, &cs);
+        // Paired instances carry one commitment per round, plus the shared-column one.
+        let paired_num_commitments = constraint_system_metainfo.round_sizes.len()
+            + usize::from(PairedCircuit::SHARED_COLUMN);
 
         let Some((consistency_markers, step_circuit_instances)) = native_num_io.split_first()
         else {
@@ -173,13 +207,13 @@ where
             z_i: [C::Base::ZERO; ARITY],
             U: RelaxedPlonkInstance::new(
                 constraint_system_metainfo.num_challenges,
-                constraint_system_metainfo.round_sizes.len(),
+                paired_num_commitments,
                 step_circuit_instances.len(),
             ),
             u: FoldablePlonkInstance::new(PlonkInstance::new(
                 paired_num_io,
                 constraint_system_metainfo.num_challenges,
-                constraint_system_metainfo.round_sizes.len(),
+                paired_num_commitments,
             ))
             .expect("you can't use plonk instance without consistency markers"),
             step_circuit_instances: step_circuit_instances
@@ -269,6 +303,44 @@ where
     pub input: StepInputs<'link, ARITY, C, RO>,
 }
 
+/// Off-circuit mirror of the in-circuit chaining step: `H(ic, C_shared)`, squeezed to
+/// [`NUM_HASH_BITS`]. `C` is the curve whose commitments are chained; `C::Base` is the field of
+/// the chain that carries `ic` in its `z[0]`.
+pub(crate) fn chain_shared_commitment<C, RO>(
+    ro_constant: RO::Constants,
+    ic: C::Base,
+    shared_commitment: &C,
+) -> C::Base
+where
+    C: CurveAffine,
+    C::Base: PrimeFieldBits + FromUniformBytes<64>,
+    RO: ROTrait<C::Base>,
+{
+    RO::new(ro_constant)
+        .absorb_field(ic)
+        .absorb_point(shared_commitment)
+        .squeeze::<C::Base>(NUM_HASH_BITS)
+}
+
+/// Whether a circuit's instances carry a shared-column commitment (see
+/// [`StepCircuit::SHARED_COLUMN`]). Used when sizing the *paired* circuit's instances, which a
+/// step-folding circuit only knows through its type.
+pub(crate) trait PairedSharedColumn {
+    const SHARED_COLUMN: bool;
+}
+
+impl<const ARITY: usize, C, SC, RO, const T: usize> PairedSharedColumn
+    for StepFoldingCircuit<'_, ARITY, C, SC, RO, T>
+where
+    C: CurveAffine,
+    C::Base: PrimeFieldBits + FromUniformBytes<64>,
+    C::Scalar: PrimeFieldBits + FromUniformBytes<64>,
+    SC: StepCircuit<ARITY, C::Base> + Sized,
+    RO: ROCircuitTrait<C::Base>,
+{
+    const SHARED_COLUMN: bool = SC::SHARED_COLUMN;
+}
+
 impl<const ARITY: usize, C, SC, RO, const T: usize> StepFoldingCircuit<'_, ARITY, C, SC, RO, T>
 where
     C: CurveAffine,
@@ -336,9 +408,33 @@ where
         let consistency_markers = cs.instance_column();
         cs.enable_equality(consistency_markers);
 
+        // The shared-value column is allocated before anything else, so it is always advice
+        // column 0 and its commitment uses the generators `ck[0..2^k]` in every circuit.
+        let shared_column = SC::SHARED_COLUMN.then(|| {
+            let column = cs.advice_column();
+            assert_eq!(column.index(), 0, "shared column must be advice column 0");
+
+            // The decider reads every advice column's value at its evaluation point from the
+            // gate queries, so each advice column must appear in some gate at rotation 0. The
+            // shared column is usually only copy-constrained, so add a vacuous gate that queries
+            // it: `off * shared`, where the fixed column `off` is never assigned (all zero).
+            let off = cs.fixed_column();
+            cs.create_gate("shared column query", |meta| {
+                let shared = meta.query_advice(column, Rotation::cur());
+                let off = meta.query_fixed(off, Rotation::cur());
+                vec![off * shared]
+            });
+            column
+        });
+
         let main_gate_config = MainGate::configure(cs);
         let before = cs.num_instance_columns();
-        let step_config = <SC as StepCircuit<ARITY, C::Base>>::configure(cs);
+        let step_config = match shared_column {
+            Some(shared) => {
+                <SC as StepCircuit<ARITY, C::Base>>::configure_with_shared_column(cs, shared)
+            }
+            None => <SC as StepCircuit<ARITY, C::Base>>::configure(cs),
+        };
         let after = cs.num_instance_columns();
 
         let step_circuit_instances = (1..=(after - before))
@@ -585,7 +681,8 @@ where
                 Halo2PlonkError::Synthesis
             })?;
 
-        let (assigned_new_U, assigned_input) = layouter
+        let chain_shared = self.input.step_pp.chain_paired_shared_commitment();
+        let (assigned_new_U, assigned_input, shared_commitment) = layouter
             .assign_region(
                 || "make folding",
                 |region| {
@@ -596,6 +693,30 @@ where
 
                     let assigned_is_zero_step =
                         gate.is_zero_term(&mut region, assigned_step.clone())?;
+
+                    // Shared-column commitment of the instance that enters the accumulator at
+                    // this step: in the base case the new accumulator is the input `U` itself,
+                    // otherwise it is the incoming `u` that gets folded.
+                    let shared_commitment = if chain_shared {
+                        let base = U_new_base.folded_W.last().expect("shared commitment in U");
+                        let incoming = w
+                            .input_W_commitments
+                            .last()
+                            .expect("shared commitment in u");
+                        Some(
+                            EccChip::<C, MainGate<C::Base, T>>::new(
+                                config.main_gate_config.clone(),
+                            )
+                            .conditional_select(
+                                &mut region,
+                                base,
+                                incoming,
+                                &assigned_is_zero_step,
+                            )?,
+                        )
+                    } else {
+                        None
+                    };
 
                     let new_U = AssignedRelaxedPlonkInstance::<
                         C,
@@ -626,7 +747,7 @@ where
                         .try_into()
                         .unwrap();
 
-                    Ok((new_U, assigned_input))
+                    Ok((new_U, assigned_input, shared_commitment))
                 },
             )
             .map_err(|err| {
@@ -641,6 +762,30 @@ where
                 error!("while synthesize_step: {err:?}");
                 Halo2PlonkError::Synthesis
             })?;
+
+        // Nebula-style incremental commitment: z_out[0] = H(z_out[0], C_shared).
+        let z_output = match shared_commitment {
+            None => z_output,
+            Some(point) => {
+                assert!(ARITY >= 1, "chaining a shared commitment needs arity >= 1");
+                let mut z_output = z_output;
+                z_output[0] = layouter.assign_region(
+                    || "chain shared commitment",
+                    |region| {
+                        let mut ctx = RegionCtx::new(region, 0);
+                        let bits = RO::new(
+                            config.main_gate_config.clone(),
+                            self.input.step_pp.ro_constant.clone(),
+                        )
+                        .absorb_base(WrapValue::Assigned(z_output[0].clone()))
+                        .absorb_point(WrapValue::from_assigned_point(&point))
+                        .squeeze_n_bits(&mut ctx, NUM_HASH_BITS)?;
+                        MainGate::new(config.main_gate_config.clone()).le_bits_to_num(&mut ctx, &bits)
+                    },
+                )?;
+                z_output
+            }
+        };
 
         let output_hash = layouter
             .assign_region(

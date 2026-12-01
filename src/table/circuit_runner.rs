@@ -64,6 +64,9 @@ impl<F: PrimeField, CT: Circuit<F>> CircuitRunner<F, CT> {
             gates,
             permutation_data,
             lookup_arguments: plonk::lookup::Arguments::compress_from(&self.cs),
+            // The runner only sees a halo2 `ConstraintSystem`, which has no notion of a shared
+            // column; callers that use one set it afterwards (see `PlonkStructure::shared_column`).
+            shared_column: None,
         })
     }
 

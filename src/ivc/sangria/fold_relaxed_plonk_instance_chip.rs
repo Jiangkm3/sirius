@@ -342,7 +342,7 @@ pub(crate) struct AssignedWitness<C: CurveAffine, const MARKERS: usize> {
 
     /// Assigned point representing the commitment to the `W` value of the input PLONK instance.
     /// Sourced directly from [`PlonkInstance::W_commitments`] provided to [`FoldRelaxedPlonkInstanceChip::fold`].
-    input_W_commitments: Vec<AssignedPoint<C>>,
+    pub(crate) input_W_commitments: Vec<AssignedPoint<C>>,
 
     /// Vector of vectors of assigned values for each limb of the input instances.
     /// Sourced directly from [`PlonkInstance::instance`] provided to [`FoldRelaxedPlonkInstanceChip::fold`].
